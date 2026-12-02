@@ -1,0 +1,30 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+jobs:
+  # Clippy and the tests in each dialect build: both trees (the default), and
+  # each tree alone (the other one is then not compiled at all).
+  check:
+    name: clippy + test (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: both dialects
+            features: ""
+          - name: dialect-v1 only
+            features: --no-default-features --features dialect-v1
+          - name: dialect-legacy only
+            features: --no-default-features --features dialect-legacy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.96.0"
+          components: clippy
+      - run: cargo clippy --workspace --all-targets ${{ matrix.features }} -- -D warnings
+      - run: cargo test --workspace ${{ matrix.features }}
