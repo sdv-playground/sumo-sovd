@@ -16,8 +16,8 @@ sumo-codec = { git = "https://github.com/tr-sdv-sandbox/sumo-rs.git", tag = "v0.
 sumo-sovd-flash-engine = { path = "../engine", default-features = false }
 
 # SOVD REST API client
-sovd-client = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.16", default-features = false }
-sovd-core = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.16" }
+sovd-client = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.19", default-features = false }
+sovd-core = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.19" }
 
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
@@ -37,6 +37,6 @@ dialect-legacy = ["sovd-client/dialect-legacy", "sumo-sovd-flash-engine/dialect-
 dialect-v1 = ["sovd-client/dialect-v1", "sumo-sovd-flash-engine/dialect-v1"]
 
 [dev-dependencies]
-sovd-api = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.16" }
+sovd-api = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.19" }
 axum = "0.8"
 parking_lot = "0.12"

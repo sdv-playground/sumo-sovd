@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use sovd_client::{Dialect, Paths, SovdClient};
+use sovd_client::{Dialect, Paths, SovdClient, VerdictScope};
 use tracing::{error, info, warn};
 
 use crate::ecu;
@@ -36,6 +36,9 @@ pub trait BaseResolver: Send + Sync {
     /// The base URL the device answers on right now, or None if it answers nowhere yet.
     async fn resolve(&self) -> Option<String>;
 }
+
+/// An update a verdict settles: `(component, gateway, update_id)`.
+type Verdictable = (String, Option<String>, String);
 
 #[derive(Clone)]
 pub struct FlashEngine {
@@ -190,7 +193,13 @@ impl FlashEngine {
             })
             .collect();
 
-        let mut staged: Vec<String> = Vec::new();
+        // Each staged update with the verdict scope its execute status stated.
+        let mut staged: Vec<(String, Option<VerdictScope>)> = Vec::new();
+        let mut run = ecu::StagingRun {
+            tokens: &*self.token,
+            node_trial_rolled_back: false,
+            opened: None,
+        };
 
         // Stage in an order that never trips the device's owed-reboot gate: a
         // component whose staging ARMS a node-level activation reboot
@@ -218,17 +227,25 @@ impl FlashEngine {
                 &token,
                 self.insecure,
                 self.ca_cert_pem.as_deref(),
+                &mut run,
             )
             .await
             {
                 Ok(result) => {
                     statuses[i].update_type = result.update_type;
                     statuses[i].update_id = Some(result.update_id.clone());
+                    // On `/v1` every execute is orchestrated: an application or
+                    // removal update can wait for a verdict too. It runs already
+                    // (nothing to restart), so it is in trial until `commit_all` /
+                    // `rollback_all` settle it — never reported committed before.
+                    let awaits_settle = result.awaiting_verdict
+                        && (result.update_type == UpdateType::Firmware || paths.is_v1());
                     // Banked components paused at awaiting-verdict enter the
                     // Staged → reset → commit pipeline; everything else (auto-
                     // completed singleshot, application, policy, removal) is done.
                     statuses[i].state = match (result.update_type, result.awaiting_verdict) {
                         (UpdateType::Firmware, true) => EcuState::Staged,
+                        (_, true) if awaits_settle => EcuState::Activated,
                         (UpdateType::Firmware, false) => EcuState::Committed,
                         // Disable/removal is singleshot-irreversible: it auto-
                         // commits like singleshot firmware (never orchestrates, so
@@ -241,8 +258,8 @@ impl FlashEngine {
                     };
                     statuses[i].active_version = result.active_version;
                     statuses[i].previous_version = result.previous_version;
-                    if result.update_type == UpdateType::Firmware && result.awaiting_verdict {
-                        staged.push(comp.clone());
+                    if awaits_settle {
+                        staged.push((comp.clone(), result.verdict_scope));
                     }
                     info!(
                         component = %comp,
@@ -255,7 +272,11 @@ impl FlashEngine {
                     statuses[i].state = EcuState::Failed;
                     statuses[i].error = Some(format!("{e}"));
                     error!(component = %comp, error = %e, "ECU staging failed");
-                    self.rollback_staged(&staged, &mut statuses).await;
+                    let failed = run
+                        .opened
+                        .take()
+                        .map(|update_id| (comp.as_str(), job.gateway_id.as_deref(), update_id));
+                    self.rollback_staged(&staged, &mut statuses, failed).await;
                     return Err(EngineError::FlashFailed {
                         component: comp.clone(),
                         message: format!("{e}"),
@@ -762,36 +783,36 @@ impl FlashEngine {
     /// unit. So ONE node-level verdict commits every in-trial component at once
     /// (resolved from NV by the device). The per-component path stays for local
     /// resets, where the paused execute task is still alive to release.
+    ///
+    /// On `/v1` the device decides instead, per update (see
+    /// [`split_by_scope`](Self::split_by_scope)): the members of the node
+    /// transaction take ONE node commit, the others their own commit; any
+    /// activated update awaiting a verdict is settled, whatever its kind.
     pub async fn commit_all(&self, ecus: &mut [EcuStatus]) -> Result<(), EngineError> {
-        let to_commit: Vec<(String, Option<String>, String)> = ecus
-            .iter()
-            .filter(|e| e.state == EcuState::Activated && e.update_type == UpdateType::Firmware)
-            .filter_map(|e| {
-                e.update_id
-                    .clone()
-                    .map(|id| (e.component_id.clone(), e.gateway_id.clone(), id))
-            })
-            .collect();
+        let to_commit = self.awaiting_verdict(ecus);
 
         if to_commit.is_empty() {
             return Ok(());
         }
 
-        if self.force_ecu_reset {
-            info!(ecus = to_commit.len(), "committing (node-level verdict)");
-            let expected: Vec<String> = to_commit.iter().map(|(c, _, _)| c.clone()).collect();
+        let (node, own) = self.split_by_scope(to_commit).await?;
+        if !node.is_empty() {
+            info!(ecus = node.len(), "committing (node-level verdict)");
+            let expected: Vec<String> = node.iter().map(|(c, _, _)| c.clone()).collect();
             self.commit_node_trials_for(&expected).await?;
-            for (comp, _, _) in &to_commit {
+            for (comp, _, _) in &node {
                 if let Some(s) = ecus.iter_mut().find(|s| &s.component_id == comp) {
                     s.state = EcuState::Committed;
                 }
             }
             info!("commit complete (node-level)");
+        }
+        if own.is_empty() {
             return Ok(());
         }
 
-        info!(ecus = to_commit.len(), "committing");
-        for (comp, gw, update_id) in &to_commit {
+        info!(ecus = own.len(), "committing");
+        for (comp, gw, update_id) in &own {
             info!(component = %comp, "committing");
             self.commit_one(comp, gw.as_deref(), update_id).await?;
             if let Some(s) = ecus.iter_mut().find(|s| &s.component_id == comp) {
@@ -807,33 +828,27 @@ impl FlashEngine {
     /// Same node-reboot vs local-reset split as [`commit_all`]: on
     /// `force_ecu_reset` a single node-level verdict rolls back the whole
     /// in-trial set; otherwise the per-component path releases each live task.
+    /// On `/v1` the device's scopes decide, as in [`commit_all`].
     pub async fn rollback_all(&self, ecus: &mut [EcuStatus]) -> Result<(), EngineError> {
-        let to_rollback: Vec<(String, Option<String>, String)> = ecus
-            .iter()
-            .filter(|e| e.state == EcuState::Activated && e.update_type == UpdateType::Firmware)
-            .filter_map(|e| {
-                e.update_id
-                    .clone()
-                    .map(|id| (e.component_id.clone(), e.gateway_id.clone(), id))
-            })
-            .collect();
+        let to_rollback = self.awaiting_verdict(ecus);
 
         if to_rollback.is_empty() {
             return Ok(());
         }
 
-        if self.force_ecu_reset {
-            warn!(
-                ecus = to_rollback.len(),
-                "rolling back (node-level verdict)"
-            );
-            let expected: Vec<String> = to_rollback.iter().map(|(c, _, _)| c.clone()).collect();
+        let (node, own) = self.split_by_scope(to_rollback).await?;
+        if !node.is_empty() {
+            warn!(ecus = node.len(), "rolling back (node-level verdict)");
+            let expected: Vec<String> = node.iter().map(|(c, _, _)| c.clone()).collect();
             self.rollback_node_trials_for(&expected).await?;
-            for (comp, _, _) in &to_rollback {
+            for (comp, _, _) in &node {
                 if let Some(s) = ecus.iter_mut().find(|s| &s.component_id == comp) {
                     s.state = EcuState::RolledBack;
                 }
             }
+        }
+        let to_rollback = own;
+        if to_rollback.is_empty() {
             return Ok(());
         }
 
@@ -1025,12 +1040,57 @@ impl FlashEngine {
     }
 
     /// Roll back already-staged components after a mid-stage failure.
-    async fn rollback_staged(&self, staged: &[String], statuses: &mut [EcuStatus]) {
+    ///
+    /// On `/v1` by the scope each update's execute stated (else its component's):
+    /// the members of the node transaction by ONE node rollback (the device covers
+    /// members staged but not yet restarted), the others by their own rollback, as
+    /// do updates whose scope the device does not state. `failed` is the update the
+    /// failing staging opened: a node rollback refused (409) while it is still
+    /// executing is sent again once it has left its execute.
+    async fn rollback_staged(
+        &self,
+        staged: &[(String, Option<VerdictScope>)],
+        statuses: &mut [EcuStatus],
+        failed: Option<(&str, Option<&str>, String)>,
+    ) {
         if staged.is_empty() {
             return;
         }
         warn!(count = staged.len(), "rolling back staged ECUs");
-        for rc in staged {
+        let mut own: Vec<&String> = Vec::new();
+        let mut node: Vec<String> = Vec::new();
+        for (rc, stated) in staged {
+            if !self.is_v1() {
+                own.push(rc);
+                continue;
+            }
+            let scope = match stated {
+                Some(scope) => Some(scope.clone()),
+                None => self.component_scope(rc).await,
+            };
+            match scope {
+                Some(VerdictScope::Node) => node.push(rc.clone()),
+                Some(VerdictScope::Update) | None => own.push(rc),
+                Some(VerdictScope::Other(scope)) => {
+                    let e = ecu::unknown_verdict_scope(rc, &scope);
+                    error!(error = %e, "staged updates not rolled back");
+                    return;
+                }
+            }
+        }
+        if !node.is_empty() {
+            match self.rollback_node_after_execute(&node, failed).await {
+                Ok(()) => {
+                    for rc in &node {
+                        if let Some(s) = statuses.iter_mut().find(|s| &s.component_id == rc) {
+                            s.state = EcuState::RolledBack;
+                        }
+                    }
+                }
+                Err(re) => warn!(components = ?node, error = %re, "node rollback failed"),
+            }
+        }
+        for rc in own {
             let (gw, update_id) = statuses
                 .iter()
                 .find(|s| &s.component_id == rc)
@@ -1048,6 +1108,160 @@ impl FlashEngine {
                 }
                 Err(re) => warn!(component = %rc, error = %re, "rollback failed"),
             }
+        }
+    }
+
+    /// `/v1`: the node rollback of `expected` after a staging failure. A 409 while
+    /// `failed` (the update the failing staging opened) is still in the middle of
+    /// its execute is the device's "retry once it waits for a verdict": wait for it
+    /// to leave its execute, then send the rollback once more. Any other refusal is
+    /// the error.
+    async fn rollback_node_after_execute(
+        &self,
+        expected: &[String],
+        failed: Option<(&str, Option<&str>, String)>,
+    ) -> Result<(), EngineError> {
+        let token = self.token.token("").await?;
+        let paths = self.paths().await?;
+        let (url, ca) = (self.server_url(), self.ca_cert_pem.as_deref());
+        let refused = match ecu::rollback_node_trials_answer(
+            &url,
+            &paths,
+            expected,
+            &token,
+            self.insecure,
+            ca,
+        )
+        .await?
+        {
+            Ok(()) => return Ok(()),
+            Err(refused) => refused,
+        };
+        if refused.status == reqwest::StatusCode::CONFLICT {
+            if let Some((comp, gw, update_id)) = failed {
+                let comp_token = self.token.token(comp).await?;
+                let waited = ecu::wait_out_execute(
+                    &url,
+                    &paths,
+                    comp,
+                    gw,
+                    &update_id,
+                    &comp_token,
+                    self.insecure,
+                    ca,
+                )
+                .await?;
+                if waited {
+                    info!(component = %comp, "update left its execute — node rollback again");
+                    return self.rollback_node_trials_for(expected).await;
+                }
+            }
+        }
+        Err(refused.into())
+    }
+
+    /// The activated updates a verdict settles: firmware in trial, and on `/v1`
+    /// any update that waits for one (see `stage_all`).
+    fn awaiting_verdict(&self, ecus: &[EcuStatus]) -> Vec<Verdictable> {
+        let v1 = self.is_v1();
+        ecus.iter()
+            .filter(|e| {
+                e.state == EcuState::Activated && (e.update_type == UpdateType::Firmware || v1)
+            })
+            .filter_map(|e| {
+                e.update_id
+                    .clone()
+                    .map(|id| (e.component_id.clone(), e.gateway_id.clone(), id))
+            })
+            .collect()
+    }
+
+    /// Split updates into those the node operation settles and those settled by
+    /// their own verdict. On the legacy tree by `force_ecu_reset` (all one way).
+    /// On `/v1` the device decides per update: its status's
+    /// `x-update.verdict_scope`, else its component's
+    /// `capabilities.x-update.verdict_scope`, else (a device stating neither)
+    /// `force_ecu_reset`. A scope this engine does not know fails the split before
+    /// any verdict is sent.
+    async fn split_by_scope(
+        &self,
+        updates: Vec<Verdictable>,
+    ) -> Result<(Vec<Verdictable>, Vec<Verdictable>), EngineError> {
+        if !self.is_v1() {
+            return Ok(if self.force_ecu_reset {
+                (updates, Vec::new())
+            } else {
+                (Vec::new(), updates)
+            });
+        }
+        let (mut node, mut own) = (Vec::new(), Vec::new());
+        for (comp, gw, update_id) in updates {
+            let scope = match self.update_scope(&comp, gw.as_deref(), &update_id).await? {
+                Some(scope) => Some(scope),
+                None => self.component_scope(&comp).await,
+            };
+            let to_node = match scope {
+                Some(VerdictScope::Node) => true,
+                Some(VerdictScope::Update) => false,
+                None => self.force_ecu_reset,
+                Some(VerdictScope::Other(scope)) => {
+                    return Err(ecu::unknown_verdict_scope(&comp, &scope))
+                }
+            };
+            if to_node {
+                node.push((comp, gw, update_id));
+            } else {
+                own.push((comp, gw, update_id));
+            }
+        }
+        Ok((node, own))
+    }
+
+    /// `/v1`: the update's own `x-update.verdict_scope`, read off its status.
+    async fn update_scope(
+        &self,
+        comp: &str,
+        gw: Option<&str>,
+        update_id: &str,
+    ) -> Result<Option<VerdictScope>, EngineError> {
+        let token = self.token.token(comp).await?;
+        let paths = self.paths().await?;
+        Ok(ecu::update_verdict_scope(
+            &self.server_url(),
+            &paths,
+            comp,
+            gw,
+            update_id,
+            &token,
+            self.insecure,
+            self.ca_cert_pem.as_deref(),
+        )
+        .await)
+    }
+
+    /// `/v1`: the component's `capabilities.x-update.verdict_scope`. `None` when
+    /// unstated or unreadable.
+    async fn component_scope(&self, comp: &str) -> Option<VerdictScope> {
+        let token = self.token.token(comp).await.ok()?;
+        let paths = self.paths().await.ok()?;
+        ecu::component_verdict_scope(
+            &self.server_url(),
+            &paths,
+            comp,
+            &token,
+            self.insecure,
+            self.ca_cert_pem.as_deref(),
+        )
+        .await
+    }
+
+    /// Whether the engine speaks `/v1` — from the dialect, without discovery.
+    fn is_v1(&self) -> bool {
+        match self.dialect {
+            #[cfg(feature = "dialect-v1")]
+            Dialect::V1 => true,
+            #[allow(unreachable_patterns)]
+            _ => false,
         }
     }
 
