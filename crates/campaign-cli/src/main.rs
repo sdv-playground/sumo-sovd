@@ -19,6 +19,7 @@ use tracing::{error, info};
 
 use sumo_sovd_orchestrator::campaign::{CampaignConfig, CampaignOrchestrator, EcuTarget};
 use sumo_sovd_orchestrator::targets::{parse_l1_campaign_with_payloads, MultiflashSpec};
+use sumo_sovd_orchestrator::Dialect;
 
 // =============================================================================
 // CLI
@@ -36,6 +37,11 @@ struct Cli {
     /// SOVD server URL
     #[arg(long, default_value = "http://localhost:4000", global = true)]
     server: String,
+
+    /// SOVD tree to speak: `legacy`, or `v1` (the ISO 17978-3 tree; the node the
+    /// server presents is discovered). There is no fallback between them.
+    #[arg(long, global = true, env = "SUMO_SOVD_DIALECT", default_value_t = Dialect::default())]
+    dialect: Dialect,
 
     /// Path to trust anchor (signing public key, COSE_Key CBOR)
     #[arg(long, global = true)]
@@ -182,7 +188,8 @@ async fn main() {
         // is exposed here. The orchestrator is insecure-capable (see
         // CampaignConfig::insecure) when a future flag wants it.
         insecure: false,
-    });
+    })
+    .with_dialect(cli.dialect);
 
     let result = match cli.command {
         Command::Deploy {

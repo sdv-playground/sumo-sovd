@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
 use sovd_client::flash::{FlashClient, FlashConfig, FlashError};
-use sovd_client::{OperationExecution, OperationStatus, SovdClient, SovdClientError};
+use sovd_client::{OperationExecution, OperationStatus, Paths, SovdClient, SovdClientError};
 use sovd_core::EntityStatus;
 use sumo_crypto::RustCryptoBackend;
 use sumo_onboard::Validator;
@@ -42,6 +42,7 @@ async fn open_update_or_rollback_pending(
             let cfg = flash_client.config();
             let state = read_node_update_state(
                 &cfg.connection.base_url,
+                &cfg.paths,
                 cfg.connection.bearer.as_deref().unwrap_or(""),
                 cfg.insecure,
                 cfg.ca_cert_pem.as_deref(),
@@ -180,13 +181,17 @@ fn digest_hex(manifest: &sumo_onboard::Manifest, i: usize) -> Option<String> {
     Some(digest.bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// `GET /vehicle/v1/data/x-update-state` — a NODE-level vendor resource at
-/// the vehicle root, so it is read with a direct GET (not the per-component
-/// `SovdClient::read_data`). `Err` when the resource is unreachable/absent (an
-/// older device predating the field) or the body will not parse — the caller
-/// treats any failure as unconfirmed and refuses the destructive rollback.
+/// `GET {node}/data/x-update-state` — a NODE-level vendor resource (the tree's
+/// root, or the node on a `/v1` node server: [`Paths::node_level`]), so it is
+/// read with a direct GET (not the per-component `SovdClient::read_data`). On
+/// `/v1` the answer is an ISO 17978-3 `ReadValue` whose `data` is the state; on
+/// the legacy tree it is the bare state. `Err` when the resource is
+/// unreachable/absent (an older device predating the field) or the body will
+/// not parse — the caller treats any failure as unconfirmed and refuses the
+/// destructive rollback.
 async fn read_node_update_state(
     server_url: &str,
+    paths: &Paths,
     token: &str,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
@@ -194,35 +199,43 @@ async fn read_node_update_state(
     // Same one-off CA-trust seam as the node-verdict POST.
     let client = build_verdict_client(insecure, ca_cert_pem, "x-update-state")?;
     let base = server_url.trim_end_matches('/');
-    let mut resource = "x-update-state";
-    let (mut status, mut body) = send_node_request(
-        client.get(format!("{base}/vehicle/v1/data/{resource}")),
-        token,
-        resource,
-    )
-    .await?;
-    // Transitional: hosts before the x-update aliases (sumo-machine-manager <
-    // v0.1.13 / SOVDd v0.1.0) answer 404 here; remove with the x-ota retirement.
-    if status == reqwest::StatusCode::NOT_FOUND {
-        resource = "x-ota-update-state";
+    let url = |resource: &str| format!("{base}{}", paths.node_level(&format!("/data/{resource}")));
+    let resource = "x-update-state";
+    let answer = send_node_request(client.get(url(resource)), token, resource).await?;
+    // Transitional, legacy tree only: hosts before the x-update aliases
+    // (sumo-machine-manager < v0.1.13 / SOVDd v0.1.0) answer 404 here; remove with
+    // the x-ota retirement. On `/v1` the 404 is the answer.
+    #[cfg(feature = "dialect-legacy")]
+    let (resource, answer) = if !paths.is_v1() && answer.0 == reqwest::StatusCode::NOT_FOUND {
+        let resource = "x-ota-update-state";
         info!("x-update-state not served (404) — falling back to legacy {resource}");
-        (status, body) = send_node_request(
-            client.get(format!("{base}/vehicle/v1/data/{resource}")),
-            token,
-            resource,
-        )
-        .await?;
-    }
+        let answer = send_node_request(client.get(url(resource)), token, resource).await?;
+        (resource, answer)
+    } else {
+        (resource, answer)
+    };
+    let (status, body) = answer;
     if !status.is_success() {
         return Err(EngineError::FlashFailed {
             component: "node".to_string(),
             message: format!("{resource}: HTTP {status}: {body}"),
         });
     }
-    serde_json::from_str(&body).map_err(|e| EngineError::FlashFailed {
+    let state = if paths.is_v1() {
+        serde_json::from_str::<ReadValue<NodeUpdateStateProbe>>(&body).map(|v| v.data)
+    } else {
+        serde_json::from_str(&body)
+    };
+    state.map_err(|e| EngineError::FlashFailed {
         component: "node".to_string(),
         message: format!("{resource}: unparseable body ({e}): {body}"),
     })
+}
+
+/// An ISO 17978-3 `ReadValue` (Table 85) — a `/v1` data read: the value is `data`.
+#[derive(serde::Deserialize)]
+struct ReadValue<T> {
+    data: T,
 }
 
 /// Send one node-level request (bearer attached when `token` is set) and return
@@ -300,6 +313,7 @@ fn is_container_image_manifest(manifest: &sumo_onboard::Manifest) -> bool {
 pub async fn flash_ecu_to_staging(
     job: &FlashJob,
     server_url: &str,
+    paths: &Paths,
     trust_anchor: &[u8],
     token: &str,
     insecure: bool,
@@ -334,7 +348,8 @@ pub async fn flash_ecu_to_staging(
         .to_string();
     info!(component = %comp, gateway = ?gw, update_type = ?update_type, "starting ECU flash (assumes already unlocked)");
 
-    let flash_client = build_flash_client(server_url, comp, gw, token, insecure, ca_cert_pem)?;
+    let flash_client =
+        build_flash_client(server_url, paths, comp, gw, token, insecure, ca_cert_pem)?;
 
     let update_id =
         open_update_or_rollback_pending(&flash_client, comp, &pkg_name, &pkg_version).await?;
@@ -364,7 +379,8 @@ pub async fn flash_ecu_to_staging(
             let present = if job.payloads.is_empty() {
                 HashSet::new()
             } else {
-                match read_node_update_state(server_url, token, insecure, ca_cert_pem).await {
+                match read_node_update_state(server_url, paths, token, insecure, ca_cert_pem).await
+                {
                     Ok(state) => staged_part_digests(&state, comp),
                     Err(e) => {
                         debug!(component = %comp, "x-update-state unreadable ({e}) — uploading every part");
@@ -460,6 +476,7 @@ pub async fn flash_ecu_to_staging(
         Err(e) => {
             if let Err(de) = abort_update_session(
                 server_url,
+                paths,
                 comp,
                 gw,
                 &e_update_id,
@@ -486,9 +503,13 @@ pub async fn flash_ecu_to_staging(
 /// dir). Bare reqwest with the same TLS/auth seams as `node_verdict`, not a
 /// `FlashClient` method, so it doesn't wait on an upstream SOVDd
 /// release/tag/bump wave for one verb. Best-effort: 404 (session already
-/// gone) is success.
+/// gone) is success. On `/v1` a DELETE while the update is still in its execute
+/// phase answers 405 (ISO 17978-3 §7.18.8): an error like any other non-2xx,
+/// named as such.
+#[allow(clippy::too_many_arguments)]
 async fn abort_update_session(
     server_url: &str,
+    paths: &Paths,
     comp: &str,
     gateway_id: Option<&str>,
     update_id: &str,
@@ -497,13 +518,13 @@ async fn abort_update_session(
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<(), EngineError> {
     // Same base-prefix shape as FlashConfig::base_prefix — sub-entity
-    // components live under /components/{gateway}/apps/{app}.
+    // components live under {member(gateway)}/apps/{app}.
     let comp_path = match gateway_id {
-        Some(gw) => format!("{gw}/apps/{}", comp.replace('/', "%2F")),
-        None => comp.to_string(),
+        Some(gw) => paths.app(gw, &comp.replace('/', "%2F")),
+        None => paths.member(comp),
     };
     let url = format!(
-        "{}/vehicle/v1/components/{comp_path}/updates/{update_id}",
+        "{}{comp_path}/updates/{update_id}",
         server_url.trim_end_matches('/')
     );
     let builder = reqwest::Client::builder();
@@ -533,6 +554,14 @@ async fn abort_update_session(
     let status = resp.status();
     if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
         Ok(())
+    } else if paths.is_v1() && status == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+        Err(EngineError::FlashFailed {
+            component: comp.to_string(),
+            message: format!(
+                "abort session: HTTP {status} — the update is still in its execute phase, \
+                 which this tree does not delete"
+            ),
+        })
     } else {
         Err(EngineError::FlashFailed {
             component: comp.to_string(),
@@ -641,6 +670,7 @@ async fn stage_lifecycle(
 /// non-empty). Cheap to construct per call.
 fn status_client(
     server_url: &str,
+    paths: &Paths,
     token: &str,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
@@ -650,10 +680,12 @@ fn status_client(
     } else {
         SovdClient::with_bearer_token_verifying(server_url, token, insecure, ca_cert_pem)
     };
-    client.map_err(|e| EngineError::Sovd {
-        component: String::new(),
-        message: format!("sovd client: {e}"),
-    })
+    client
+        .map(|c| c.with_paths(paths.clone()))
+        .map_err(|e| EngineError::Sovd {
+            component: String::new(),
+            message: format!("sovd client: {e}"),
+        })
 }
 
 /// Read a component's heartbeat `boot_id` from `/status` `x-runtime`.
@@ -662,12 +694,13 @@ fn status_client(
 /// as "no boot_id witness" and fall back to the observed server down→up.
 pub async fn read_boot_id(
     server_url: &str,
+    paths: &Paths,
     component_id: &str,
     token: &str,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Option<u32> {
-    let client = status_client(server_url, token, insecure, ca_cert_pem).ok()?;
+    let client = status_client(server_url, paths, token, insecure, ca_cert_pem).ok()?;
     // (ii) `/status` unreadable → no heartbeat baseline. Stay quiet: the
     // connect-level down→up witness in `wait_activated` (which classifies its own
     // read errors) covers the reboot signal; here it is simply "no baseline".
@@ -703,12 +736,13 @@ pub async fn read_boot_id(
 /// `read_entity_status` (component-mgr backend) which emits it.
 pub async fn read_node_boot_id(
     server_url: &str,
+    paths: &Paths,
     component_id: &str,
     token: &str,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Option<String> {
-    let client = status_client(server_url, token, insecure, ca_cert_pem).ok()?;
+    let client = status_client(server_url, paths, token, insecure, ca_cert_pem).ok()?;
     // (ii) `/status` unreadable → no node baseline; the down→up witness covers the
     // reboot. Quiet (the connect-level signal is `wait_activated`'s job).
     let body = match client.read_status(component_id).await {
@@ -880,6 +914,7 @@ fn witness_timeout_reason(had_boot_baseline: bool, saw_down: bool, kind: Witness
 #[allow(clippy::too_many_arguments)]
 pub async fn wait_activated(
     server_url: &str,
+    paths: &Paths,
     component_id: &str,
     baseline: Option<u32>,
     node_baseline: Option<String>,
@@ -890,7 +925,7 @@ pub async fn wait_activated(
     kind: WitnessKind,
     rebase: Option<(&dyn BaseResolver, &RwLock<String>)>,
 ) -> Result<(), EngineError> {
-    let mut client = status_client(server_url, token, insecure, ca_cert_pem)?;
+    let mut client = status_client(server_url, paths, token, insecure, ca_cert_pem)?;
     let mut current_url = server_url.to_string();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     // The DOWN half of a down→up transition (1b): set once a poll fails at the
@@ -959,7 +994,7 @@ pub async fn wait_activated(
             if let Some(new_url) = resolver.resolve().await {
                 if new_url != current_url {
                     info!(old = %current_url, new = %new_url, "device base changed after restart");
-                    client = status_client(&new_url, token, insecure, ca_cert_pem)?;
+                    client = status_client(&new_url, paths, token, insecure, ca_cert_pem)?;
                     *slot.write().unwrap() = new_url.clone();
                     current_url = new_url;
                 }
@@ -989,6 +1024,7 @@ pub async fn wait_activated(
 #[allow(clippy::too_many_arguments)]
 pub async fn restart_and_verify(
     server_url: &str,
+    paths: &Paths,
     component_id: &str,
     gateway_id: Option<&str>,
     timeout_secs: u64,
@@ -997,9 +1033,18 @@ pub async fn restart_and_verify(
     ca_cert_pem: Option<&[u8]>,
     rebase: Option<(&dyn BaseResolver, &RwLock<String>)>,
 ) -> Result<(), EngineError> {
-    let baseline = read_boot_id(server_url, component_id, token, insecure, ca_cert_pem).await;
+    let baseline = read_boot_id(
+        server_url,
+        paths,
+        component_id,
+        token,
+        insecure,
+        ca_cert_pem,
+    )
+    .await;
     trigger_local_restart(
         server_url,
+        paths,
         component_id,
         gateway_id,
         token,
@@ -1009,6 +1054,7 @@ pub async fn restart_and_verify(
     .await?;
     wait_activated(
         server_url,
+        paths,
         component_id,
         baseline,
         // Local per-component restart (not a node reboot) — the node_boot_id
@@ -1026,9 +1072,10 @@ pub async fn restart_and_verify(
 }
 
 /// The single node-level verdict operation id (the verdict word in the body) of machine
-/// managers before v0.1.19.
+/// managers before v0.1.19. Legacy tree only.
 // Transitional: those hosts answer 404 on `x-update-commit` / `x-update-rollback`;
 // remove with the x-ota retirement.
+#[cfg(feature = "dialect-legacy")]
 const NODE_VERDICT_OP: &str = "x-update-verdict";
 
 /// The verdict of a node-level `x-update-commit` / `x-update-rollback` execution.
@@ -1054,7 +1101,8 @@ impl NodeVerdict {
     /// per-verdict ops map their path to the generic `operations:execute` scope,
     /// which the delegate certificate may not grant, so they refuse before any 404.
     /// The real fix is the key issuer granting that scope; on the last op a 401/403
-    /// still surfaces as an error.
+    /// still surfaces as an error. Legacy tree only: on `/v1` there is no walk.
+    #[cfg(feature = "dialect-legacy")]
     fn fallback_op_id(self, op_id: &str) -> Option<&'static str> {
         if op_id == self.op_id() {
             Some(NODE_VERDICT_OP)
@@ -1066,6 +1114,7 @@ impl NodeVerdict {
     }
 
     /// The `verdict` word in the `x-update-verdict` / legacy POST body.
+    #[cfg(feature = "dialect-legacy")]
     fn word(self) -> &'static str {
         match self {
             NodeVerdict::Commit => "commit",
@@ -1077,6 +1126,7 @@ impl NodeVerdict {
     // Transitional: hosts before the x-update aliases (sumo-machine-manager <
     // v0.1.13 / SOVDd v0.1.0) answer 404 on `x-update-*`; remove with the x-ota
     // retirement.
+    #[cfg(feature = "dialect-legacy")]
     fn legacy_op_id(self) -> &'static str {
         match self {
             NodeVerdict::Commit => "x-ota-commit-trials",
@@ -1276,12 +1326,14 @@ fn check_verdict(
 /// `/updates` sessions are gone after the reboot, so the orchestrator never
 /// re-attaches per component — it issues ONE verdict and the node fans it out
 /// from NV (the update *session* is the commit unit). Wire:
-/// `POST /vehicle/v1/operations/x-update-commit/executions` (or `x-update-rollback`)
-/// with body `{"nonce": …}` (ISO 17978-3 §7.14, at the entity root). A 404 falls back
+/// `POST {node}/operations/x-update-commit/executions` (or `x-update-rollback`) with
+/// body `{"nonce": …}` (ISO 17978-3 §7.14, at the entity root — the node on a `/v1`
+/// node server, see [`Paths::node_level`]). On the legacy tree only, a 404 falls back
 /// to `x-update-verdict` with `{"verdict": "commit"|"rollback", "nonce": …}`, then to
-/// the legacy x-ota trials op. A 401/403 falls back the same way while a next op
+/// the legacy x-ota trials op, and a 401/403 falls back the same way while a next op
 /// exists — older servers scope the new path as `operations:execute`, which the
-/// delegate certificate may not grant (see [`NodeVerdict::fallback_op_id`]).
+/// delegate certificate may not grant (see `NodeVerdict::fallback_op_id`). On `/v1`
+/// every such answer is the error.
 ///
 /// A 2xx is necessary but NOT sufficient: the §7.14 execution record in the body is
 /// parsed and [`check_verdict`]-checked — clock-free response CORRELATION (the device
@@ -1296,6 +1348,7 @@ fn check_verdict(
 /// never a silent log.
 async fn node_verdict(
     server_url: &str,
+    paths: &Paths,
     verdict: NodeVerdict,
     expected: &[String],
     token: &str,
@@ -1303,8 +1356,18 @@ async fn node_verdict(
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<(), EngineError> {
     let base = server_url.trim_end_matches('/');
-    let url_for = |op_id: &str| format!("{base}/vehicle/v1/operations/{op_id}/executions");
+    let url_for = |op_id: &str| {
+        format!(
+            "{base}{}",
+            paths.node_level(&format!("/operations/{op_id}/executions"))
+        )
+    };
+    // On the legacy tree, the op of the walk that answered: a retry starts there
+    // (the walk is not repeated). On `/v1` it is always the per-verdict op.
+    #[cfg(feature = "dialect-legacy")]
     let mut op_id = verdict.op_id();
+    #[cfg(not(feature = "dialect-legacy"))]
+    let op_id = verdict.op_id();
     // Two attempts max: the field bug was a transport-level replay (a pooled
     // connection answering with a PRIOR execution's record). A VIRGIN connection
     // sidesteps it, so a stale/nonce-mismatched first response is retried ONCE.
@@ -1320,45 +1383,31 @@ async fn node_verdict(
         // The per-verdict op carries only the nonce; `x-update-verdict` and the legacy
         // op take the verdict word too (the legacy op ignores it).
         let post = |op_id: &str| {
+            #[cfg(feature = "dialect-legacy")]
             let payload = if op_id == verdict.op_id() {
                 serde_json::json!({ "nonce": nonce })
             } else {
                 serde_json::json!({ "verdict": verdict.word(), "nonce": nonce })
             };
+            #[cfg(not(feature = "dialect-legacy"))]
+            let payload = serde_json::json!({ "nonce": nonce });
             client
                 .post(url_for(op_id))
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(payload.to_string())
         };
-        let (mut status, mut body) = send_node_request(post(op_id), token, op_id).await?;
-        // Transitional: older hosts answer 404 — or 401/403, scoping the new path as
-        // `operations:execute` — on the newer ops (see `fallback_op_id`); remove with
-        // the x-ota retirement. Every op answers the same record shape.
-        loop {
-            let refused = status == reqwest::StatusCode::UNAUTHORIZED
-                || status == reqwest::StatusCode::FORBIDDEN;
-            if status != reqwest::StatusCode::NOT_FOUND && !refused {
-                break;
-            }
-            let Some(next) = verdict.fallback_op_id(op_id) else {
-                break;
-            };
-            if refused {
-                warn!(
-                    from = op_id,
-                    op = next,
-                    "node verdict op refused ({status}) — falling back"
-                );
-            } else {
-                info!(
-                    from = op_id,
-                    op = next,
-                    "node verdict op not served (404) — falling back"
-                );
-            }
-            op_id = next;
-            (status, body) = send_node_request(post(op_id), token, op_id).await?;
-        }
+        let answer = send_node_request(post(op_id), token, op_id).await?;
+        // The old-server walk is the legacy tree's; on `/v1` the first answer stands.
+        #[cfg(feature = "dialect-legacy")]
+        let answer = if paths.is_v1() {
+            answer
+        } else {
+            let (answered, walked) =
+                walk_old_verdict_ops(verdict, op_id, answer, &post, token).await?;
+            op_id = answered;
+            walked
+        };
+        let (status, body) = answer;
         if !status.is_success() {
             return Err(EngineError::FlashFailed {
                 component: "node".to_string(),
@@ -1413,6 +1462,47 @@ async fn node_verdict(
     })
 }
 
+/// Transitional, legacy tree only: older hosts answer 404 — or 401/403, scoping the
+/// new path as `operations:execute` — on the newer verdict ops (see
+/// `NodeVerdict::fallback_op_id`); walk to the next op until one answers otherwise or
+/// none is left. Returns the op that gave `answer`. Every op answers the same record
+/// shape. Remove with the x-ota retirement.
+#[cfg(feature = "dialect-legacy")]
+async fn walk_old_verdict_ops(
+    verdict: NodeVerdict,
+    mut op_id: &'static str,
+    (mut status, mut body): (reqwest::StatusCode, String),
+    post: &dyn Fn(&str) -> reqwest::RequestBuilder,
+    token: &str,
+) -> Result<(&'static str, (reqwest::StatusCode, String)), EngineError> {
+    loop {
+        let refused =
+            status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN;
+        if status != reqwest::StatusCode::NOT_FOUND && !refused {
+            break;
+        }
+        let Some(next) = verdict.fallback_op_id(op_id) else {
+            break;
+        };
+        if refused {
+            warn!(
+                from = op_id,
+                op = next,
+                "node verdict op refused ({status}) — falling back"
+            );
+        } else {
+            info!(
+                from = op_id,
+                op = next,
+                "node verdict op not served (404) — falling back"
+            );
+        }
+        op_id = next;
+        (status, body) = send_node_request(post(op_id), token, op_id).await?;
+    }
+    Ok((op_id, (status, body)))
+}
+
 /// Build a one-off reqwest client for a node-verdict POST — the same CA-trust seam
 /// as the SovdClient/FlashClient builders: pin the given root when set, else fall
 /// back to skip-verify (`insecure`). One fresh client per verdict attempt yields a
@@ -1445,6 +1535,7 @@ fn build_verdict_client(
 /// verb, correlation + completed status still enforced, no per-component content).
 pub async fn commit_node_trials(
     server_url: &str,
+    paths: &Paths,
     expected: &[String],
     token: &str,
     insecure: bool,
@@ -1452,6 +1543,7 @@ pub async fn commit_node_trials(
 ) -> Result<(), EngineError> {
     node_verdict(
         server_url,
+        paths,
         NodeVerdict::Commit,
         expected,
         token,
@@ -1465,6 +1557,7 @@ pub async fn commit_node_trials(
 /// the component ids that must appear in the record's `rolled_back` set.
 pub async fn rollback_node_trials(
     server_url: &str,
+    paths: &Paths,
     expected: &[String],
     token: &str,
     insecure: bool,
@@ -1472,6 +1565,7 @@ pub async fn rollback_node_trials(
 ) -> Result<(), EngineError> {
     node_verdict(
         server_url,
+        paths,
         NodeVerdict::Rollback,
         expected,
         token,
@@ -1488,6 +1582,7 @@ pub async fn rollback_node_trials(
 /// wait stays the arbiter.
 pub async fn trigger_local_restart(
     server_url: &str,
+    paths: &Paths,
     component_id: &str,
     gateway_id: Option<&str>,
     token: &str,
@@ -1496,6 +1591,7 @@ pub async fn trigger_local_restart(
 ) -> Result<(), EngineError> {
     let flash_client = build_flash_client(
         server_url,
+        paths,
         component_id,
         gateway_id,
         token,
@@ -1524,8 +1620,10 @@ pub async fn trigger_local_restart(
 /// Read a component's declared `reset_kind` off the `/updates` wire (the
 /// `x-ota-reset-kind` vendor field SOVDd captures at register time). Servers
 /// that omit it deserialise to `Local`.
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_reset_kind(
     server_url: &str,
+    paths: &Paths,
     component_id: &str,
     gateway_id: Option<&str>,
     update_id: &str,
@@ -1535,6 +1633,7 @@ pub async fn fetch_reset_kind(
 ) -> Result<sovd_core::ResetKind, EngineError> {
     let flash_client = build_flash_client(
         server_url,
+        paths,
         component_id,
         gateway_id,
         token,
@@ -1558,7 +1657,8 @@ pub async fn fetch_reset_kind(
     Ok(status.reset_kind.unwrap_or_default())
 }
 
-/// Build a `FlashClient` for a component, bearing `token` when non-empty.
+/// Build a `FlashClient` for a component on the engine's resolved `paths`,
+/// bearing `token` when non-empty.
 /// `insecure` skips TLS certificate verification on the device endpoint (the
 /// `curl -k` equivalent); `false` is byte-identical to the prior `for_sovd*`
 /// constructors (full verification). `ca_cert_pem`, when `Some`, instead pins
@@ -1566,6 +1666,7 @@ pub async fn fetch_reset_kind(
 /// `insecure`); `None` keeps the `insecure` behaviour.
 pub(crate) fn build_flash_client(
     server_url: &str,
+    paths: &Paths,
     component_id: &str,
     gateway_id: Option<&str>,
     token: &str,
@@ -1573,6 +1674,7 @@ pub(crate) fn build_flash_client(
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<FlashClient, EngineError> {
     let mut builder = FlashConfig::builder(server_url)
+        .paths(paths.clone())
         .component_id(component_id)
         .insecure(insecure)
         .ca_cert_pem(ca_cert_pem.map(|c| c.to_vec()));
@@ -2170,5 +2272,48 @@ mod tests {
         let body_no =
             r#"{"execution_id":"e","operation_id":"o","status":"completed","started_at":"t"}"#;
         assert_eq!(echoed_nonce(body_no), None);
+    }
+
+    // --- abort_update_session: the DELETE's refusal ----------------------------
+
+    /// A server answering every request with `status`; its base URL.
+    async fn serve_status(status: u16) -> String {
+        let status = axum::http::StatusCode::from_u16(status).unwrap();
+        let app = axum::Router::new().fallback(move || async move { status });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    #[cfg(feature = "dialect-v1")]
+    #[tokio::test]
+    async fn abort_405_on_v1_says_the_update_is_still_executing() {
+        // `/v1` refuses to DELETE an update in its execute phase (405): still an
+        // error, named as such.
+        let url = serve_status(405).await;
+        let paths = Paths::v1(Some("hpc".into()));
+        let err = abort_update_session(&url, &paths, "vm1", None, "u1", "", false, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("HTTP 405") && err.contains("still in its execute phase"),
+            "{err}"
+        );
+    }
+
+    #[cfg(feature = "dialect-legacy")]
+    #[tokio::test]
+    async fn abort_405_on_legacy_is_a_plain_error() {
+        let url = serve_status(405).await;
+        let err = abort_update_session(&url, &Paths::legacy(), "vm1", None, "u1", "", false, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.ends_with("abort session: HTTP 405 Method Not Allowed"),
+            "{err}"
+        );
     }
 }

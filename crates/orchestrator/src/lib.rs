@@ -45,5 +45,5 @@ pub mod targets;
 
 pub use campaign::CampaignOrchestrator;
 pub use error::OrchestratorError;
-pub use sumo_sovd_flash_engine::UpdateType;
+pub use sumo_sovd_flash_engine::{Dialect, UpdateType};
 pub use targets::{parse_l1_campaign, MultiflashEcu, MultiflashSpec};

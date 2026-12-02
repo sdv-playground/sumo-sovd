@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use sovd_client::{FlashError, SovdClient};
+use sovd_client::{Dialect, Paths, SovdClient};
 use tracing::{error, info, warn};
 
 use crate::ecu;
@@ -69,6 +69,12 @@ pub struct FlashEngine {
     /// onboard orchestrator never reboots a moving vehicle; activation waits for
     /// the next power cycle.
     force_ecu_reset: bool,
+    /// The SOVD tree the engine speaks — see [`with_dialect`](Self::with_dialect).
+    dialect: Dialect,
+    /// The device's path map for `dialect`, resolved once on the first device
+    /// request and shared across clones like `server_url`. Every client and
+    /// request the engine makes takes its paths from here.
+    paths: Arc<tokio::sync::OnceCell<Paths>>,
 }
 
 impl FlashEngine {
@@ -89,7 +95,21 @@ impl FlashEngine {
             insecure,
             ca_cert_pem,
             force_ecu_reset: false,
+            dialect: Dialect::default(),
+            paths: Arc::default(),
         }
+    }
+
+    /// Speak `dialect` to the device; default [`Dialect::default`] (the legacy
+    /// tree in a build that has it). `Legacy` resolves without a request. `V1`
+    /// discovers the node the device presents once, on the first device request
+    /// (`GET /v1/components`, see `SovdClient::discover_node`), and then speaks the
+    /// node form on a node server, the flat `/v1` form otherwise; a failed
+    /// discovery fails that request. There is no fallback between the trees.
+    pub fn with_dialect(mut self, dialect: Dialect) -> Self {
+        self.dialect = dialect;
+        self.paths = Arc::default();
+        self
     }
 
     /// Activate every staged component via one coalesced node reboot rather than
@@ -181,6 +201,7 @@ impl FlashEngine {
         // so every non-arming component must open first. `statuses` stays in plan
         // order — only the staging sequence is reordered.
         let order = self.stage_order(&plan.jobs).await;
+        let paths = self.paths().await?;
 
         for (progress, &i) in order.iter().enumerate() {
             let job = &plan.jobs[i];
@@ -192,6 +213,7 @@ impl FlashEngine {
             match ecu::flash_ecu_to_staging(
                 job,
                 &self.server_url(),
+                &paths,
                 &self.trust_anchor,
                 &token,
                 self.insecure,
@@ -310,6 +332,7 @@ impl FlashEngine {
             info!("no ECUs need reset");
             return Ok(());
         }
+        let paths = self.paths().await?;
 
         // 2. Read each staged component's declared reset_kind off the wire.
         let mut local: Vec<(String, Option<String>, String)> = Vec::new();
@@ -323,6 +346,7 @@ impl FlashEngine {
                 let token = self.token.token(comp).await?;
                 ecu::fetch_reset_kind(
                     &self.server_url(),
+                    &paths,
                     comp,
                     gw.as_deref(),
                     update_id,
@@ -359,6 +383,7 @@ impl FlashEngine {
             let mut set = tokio::task::JoinSet::new();
             for (comp, gw, _update_id) in local {
                 let url = self.server_url();
+                let paths = paths.clone();
                 let token = self.token.token(&comp).await?;
                 let secs = self.timeouts.local_reset_secs;
                 let insecure = self.insecure;
@@ -368,6 +393,7 @@ impl FlashEngine {
                 set.spawn(async move {
                     let result = ecu::restart_and_verify(
                         &url,
+                        &paths,
                         &comp,
                         gw.as_deref(),
                         secs,
@@ -402,6 +428,7 @@ impl FlashEngine {
                     comp_id.clone(),
                     ecu::read_boot_id(
                         &self.server_url(),
+                        &paths,
                         comp_id,
                         &token,
                         self.insecure,
@@ -413,6 +440,7 @@ impl FlashEngine {
                     comp_id.clone(),
                     ecu::read_node_boot_id(
                         &self.server_url(),
+                        &paths,
                         comp_id,
                         &token,
                         self.insecure,
@@ -476,6 +504,7 @@ impl FlashEngine {
                 // boot-bound and invalid once the boot moves.)
                 let token = self.token_through_reboot(&comp_id, secs).await?;
                 let url = self.server_url();
+                let paths = paths.clone();
                 let baseline = baselines.get(&comp_id).copied().flatten();
                 let node_baseline = node_baselines.get(&comp_id).cloned().flatten();
                 let insecure = self.insecure;
@@ -485,6 +514,7 @@ impl FlashEngine {
                 set.spawn(async move {
                     let result = ecu::wait_activated(
                         &url,
+                        &paths,
                         &comp_id,
                         baseline,
                         node_baseline,
@@ -524,6 +554,7 @@ impl FlashEngine {
             // WITNESSED before we proceed.
             let outcome = ecu::restart_and_verify(
                 &self.server_url(),
+                &paths,
                 &comp,
                 gw.as_deref(),
                 self.timeouts.local_reset_secs,
@@ -586,6 +617,7 @@ impl FlashEngine {
             // heartbeat baseline too and require a REAL witness.
             let hb_baseline = ecu::read_boot_id(
                 &self.server_url(),
+                &paths,
                 &witness,
                 &witness_token,
                 self.insecure,
@@ -594,6 +626,7 @@ impl FlashEngine {
             .await;
             let node_baseline = ecu::read_node_boot_id(
                 &self.server_url(),
+                &paths,
                 &witness,
                 &witness_token,
                 self.insecure,
@@ -629,6 +662,7 @@ impl FlashEngine {
                 Ok(()) => {
                     ecu::wait_activated(
                         &self.server_url(),
+                        &paths,
                         &witness,
                         hb_baseline,
                         node_baseline,
@@ -686,8 +720,10 @@ impl FlashEngine {
     /// uncorrelated old-device response has nothing to exact-match, so it is refused.
     async fn commit_node_trials_for(&self, expected: &[String]) -> Result<(), EngineError> {
         let token = self.token.token("").await?;
+        let paths = self.paths().await?;
         ecu::commit_node_trials(
             &self.server_url(),
+            &paths,
             expected,
             &token,
             self.insecure,
@@ -706,8 +742,10 @@ impl FlashEngine {
     /// caller expects in the record's `rolled_back` set.
     async fn rollback_node_trials_for(&self, expected: &[String]) -> Result<(), EngineError> {
         let token = self.token.token("").await?;
+        let paths = self.paths().await?;
         ecu::rollback_node_trials(
             &self.server_url(),
+            &paths,
             expected,
             &token,
             self.insecure,
@@ -891,8 +929,10 @@ impl FlashEngine {
         update_id: &str,
     ) -> Result<(), EngineError> {
         let token = self.token.token(component_id).await?;
+        let paths = self.paths().await?;
         let flash_client = ecu::build_flash_client(
             &self.server_url(),
+            &paths,
             component_id,
             gateway_id,
             &token,
@@ -907,9 +947,13 @@ impl FlashEngine {
                 message: format!("attach: {e}"),
             })?;
         let body = match flash_client.spec_x_update_commit().await {
-            // Transitional: hosts before the x-update verbs (SOVDd < v0.1.2) answer
-            // 404 here; remove with the x-ota retirement.
-            Err(FlashError::Server { status: 404, .. }) => flash_client.spec_commit().await,
+            // Transitional, legacy tree only: hosts before the x-update verbs (SOVDd
+            // < v0.1.2) answer 404 here; remove with the x-ota retirement. On `/v1`
+            // the 404 is the answer.
+            #[cfg(feature = "dialect-legacy")]
+            Err(sovd_client::FlashError::Server { status: 404, .. }) if !paths.is_v1() => {
+                flash_client.spec_commit().await
+            }
             other => other,
         }
         .map_err(|e| EngineError::FlashFailed {
@@ -946,8 +990,10 @@ impl FlashEngine {
         update_id: &str,
     ) -> Result<(), EngineError> {
         let token = self.token.token(component_id).await?;
+        let paths = self.paths().await?;
         let flash_client = ecu::build_flash_client(
             &self.server_url(),
+            &paths,
             component_id,
             gateway_id,
             &token,
@@ -962,9 +1008,13 @@ impl FlashEngine {
                 message: format!("attach: {e}"),
             })?;
         match flash_client.spec_x_update_rollback().await {
-            // Transitional: hosts before the x-update verbs (SOVDd < v0.1.2) answer
-            // 404 here; remove with the x-ota retirement.
-            Err(FlashError::Server { status: 404, .. }) => flash_client.spec_rollback().await,
+            // Transitional, legacy tree only: hosts before the x-update verbs (SOVDd
+            // < v0.1.2) answer 404 here; remove with the x-ota retirement. On `/v1`
+            // the 404 is the answer.
+            #[cfg(feature = "dialect-legacy")]
+            Err(sovd_client::FlashError::Server { status: 404, .. }) if !paths.is_v1() => {
+                flash_client.spec_rollback().await
+            }
             other => other,
         }
         .map(|_| ())
@@ -1111,10 +1161,17 @@ impl FlashEngine {
         }
     }
 
-    /// Build a base-URL `SovdClient` for `key` (a component or gateway id),
-    /// bearing that key's token when non-empty. Used for entity-root restart
-    /// and the update-mode guard.
+    /// Build a base-URL `SovdClient` for `key` (a component or gateway id) on the
+    /// engine's paths, bearing that key's token when non-empty. Used for
+    /// entity-root restart and the update-mode guard.
     async fn sovd_client(&self, key: &str) -> Result<SovdClient, EngineError> {
+        let paths = self.paths().await?;
+        Ok(self.unresolved_client(key).await?.with_paths(paths))
+    }
+
+    /// [`sovd_client`](Self::sovd_client) before the paths are known — for the
+    /// node discovery only.
+    async fn unresolved_client(&self, key: &str) -> Result<SovdClient, EngineError> {
         let token = self.token.token(key).await?;
         let ca = self.ca_cert_pem.as_deref();
         let client = if token.is_empty() {
@@ -1126,6 +1183,35 @@ impl FlashEngine {
             component: key.to_string(),
             message: format!("sovd client: {e}"),
         })
+    }
+
+    /// The device's path map for the engine's dialect, resolved at most once per
+    /// engine (see [`with_dialect`](Self::with_dialect)).
+    async fn paths(&self) -> Result<Paths, EngineError> {
+        self.paths
+            .get_or_try_init(|| async {
+                match self.dialect {
+                    #[cfg(feature = "dialect-legacy")]
+                    Dialect::Legacy => Ok(Paths::legacy()),
+                    #[cfg(feature = "dialect-v1")]
+                    Dialect::V1 => {
+                        // Node-level, like the node verdict: the node's token.
+                        let node = self
+                            .unresolved_client("")
+                            .await?
+                            .discover_node()
+                            .await
+                            .map_err(|e| EngineError::Sovd {
+                                component: String::new(),
+                                message: format!("node discovery: {e}"),
+                            })?;
+                        info!(node = ?node, "SOVD node discovered");
+                        Ok(Paths::v1(node))
+                    }
+                }
+            })
+            .await
+            .cloned()
     }
 }
 

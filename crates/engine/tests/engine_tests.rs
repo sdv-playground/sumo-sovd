@@ -5,7 +5,9 @@
 //! enforce security, exactly as the engine's `NoAuth` path assumes).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(feature = "dialect-legacy")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -20,9 +22,11 @@ use sovd_core::{
     FlashStatus, PackageInfo, PackageStatus, VerifyResult,
 };
 
+#[cfg(feature = "dialect-legacy")]
+use sumo_sovd_flash_engine::BaseResolver;
 use sumo_sovd_flash_engine::{
-    BaseResolver, CameUp, CampaignStep, EcuState, EcuStatus, EngineError, EngineTimeouts,
-    FlashEngine, FlashJob, FlashPlan, HealthCheck, NoAuth, Payload, PayloadSource, UpdateType,
+    CameUp, CampaignStep, Dialect, EcuState, EcuStatus, EngineError, EngineTimeouts, FlashEngine,
+    FlashJob, FlashPlan, HealthCheck, NoAuth, Payload, PayloadSource, UpdateType,
 };
 
 // Off-board toolkit — builds + signs a real SUIT disable envelope so the
@@ -91,12 +95,14 @@ impl TestBackend {
 
     /// Report the node's shared per-boot nonce as `x-runtime.node_boot_id` — the
     /// witness a node reboot rotates for every component on the node.
+    #[cfg(feature = "dialect-legacy")]
     fn with_node_boot(mut self, node_boot: Arc<AtomicU32>) -> Self {
         self.node_boot = Some(node_boot);
         self
     }
 
     /// Report a `/status` other than `Ready` — a removed (disabled) component.
+    #[cfg(feature = "dialect-legacy")]
     fn with_status(self, status: EntityStatus) -> Self {
         *self.status.write() = status;
         self
@@ -468,6 +474,7 @@ async fn per_component_verdict_uses_x_update_commit() {
     assert_eq!(ecus[0].state, EcuState::Committed);
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn per_component_verdict_falls_back_to_x_ota_commit_on_404() {
     // A host predating the x-update verbs: the per-component
@@ -487,6 +494,25 @@ async fn per_component_verdict_falls_back_to_x_ota_commit_on_404() {
     );
     assert_eq!(*backend.flash_state.read(), FlashState::Committed);
     assert_eq!(ecus[0].state, EcuState::Committed);
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_per_component_verdict_404_does_not_fall_back_to_x_ota_commit() {
+    // On `/v1` the 404 on `x-update-commit` is the answer: no `x-ota-commit` PUT.
+    let (url, _backend, verdicts) = serve_per_component_verdicts(&["x-update-commit"]).await;
+    let eng = engine(&url).with_dialect(Dialect::V1);
+
+    let mut ecus = stage_and_reset(&eng, &plan(&[("ecu1", &[0xDE, 0xAD])])).await;
+    assert_eq!(ecus[0].state, EcuState::Activated);
+
+    let msg = eng.commit_all(&mut ecus).await.unwrap_err().to_string();
+    assert!(
+        msg.contains("x-update-commit") && msg.contains("404"),
+        "{msg}"
+    );
+    assert_eq!(*verdicts.read(), vec!["x-update-commit".to_string()]);
+    assert_ne!(ecus[0].state, EcuState::Committed);
 }
 
 #[tokio::test]
@@ -542,6 +568,7 @@ async fn engine_stage_failure_triggers_rollback() {
     assert_eq!(*b1.flash_state.read(), FlashState::RolledBack);
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn stage_all_stages_node_reboot_component_last_to_clear_owed_reboot_gate() {
     // Field bug (autoloader, 2026-08-21): one step carried host
@@ -722,6 +749,7 @@ async fn serve_trial_recovery_at(
     (format!("http://127.0.0.1:{port}"), rollbacks, opens, handle)
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn open_refused_in_trial_with_confirming_state_rolls_back_and_retries() {
     // x-update-state confirms vm1 is genuinely mid-trial ⇒ the EXISTING
@@ -755,6 +783,7 @@ async fn open_refused_in_trial_with_confirming_state_rolls_back_and_retries() {
     );
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn trial_recovery_probe_falls_back_to_x_ota_update_state() {
     // A host predating the x-update aliases: `x-update-state` 404s and the state is
@@ -791,6 +820,7 @@ async fn trial_recovery_probe_falls_back_to_x_ota_update_state() {
     );
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn open_refused_in_trial_but_state_idle_does_not_roll_back() {
     // The refusal said "trial mode" but x-update-state reports Idle (nothing
@@ -981,6 +1011,7 @@ fn state_with_inactive(inactive: serde_json::Value) -> serde_json::Value {
     })
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn part_resume_skips_a_part_the_bank_already_holds() {
     // `#b` survived an interrupted attempt (unsealed bank) ⇒ only `#a` and `#c` go.
@@ -1055,6 +1086,7 @@ async fn engine_reboots_committed_singleshot_with_reset_kind() {
 }
 
 /// How the mocked node answers the committed-singleshot restart PUT.
+#[cfg(feature = "dialect-legacy")]
 #[derive(Clone, Copy)]
 enum Restart {
     /// 202 Accepted + a rotated node nonce — the device's async restart.
@@ -1071,6 +1103,7 @@ enum Restart {
 /// committed-singleshot branch issues (`PUT /vehicle/v1/status/restart`) per
 /// `restart`, and records every component `/status` GET so a test can prove WHICH
 /// component was polled as the reboot witness.
+#[cfg(feature = "dialect-legacy")]
 async fn serve_node_restart(
     backends: HashMap<String, Arc<dyn DiagnosticBackend>>,
     node_boot: Arc<AtomicU32>,
@@ -1130,6 +1163,7 @@ async fn serve_node_restart(
 /// The engine with a SHORT node-reset budget: these tests assert the flow
 /// completes (or fails) on the WITNESS, so the 300s field budget would only make
 /// a regression take 300s to report itself.
+#[cfg(feature = "dialect-legacy")]
 fn engine_with_reset_budget(server_url: &str, ecu_reset_activation_secs: u64) -> FlashEngine {
     FlashEngine::new(
         server_url.to_string(),
@@ -1146,6 +1180,7 @@ fn engine_with_reset_budget(server_url: &str, ecu_reset_activation_secs: u64) ->
 
 /// As `stage_all` leaves a committed singleshot component: Committed, carrying
 /// its update_id, with the update type the manifest classified as.
+#[cfg(feature = "dialect-legacy")]
 fn committed_singleshot(component_id: &str, update_type: UpdateType) -> EcuStatus {
     EcuStatus {
         component_id: component_id.into(),
@@ -1159,6 +1194,7 @@ fn committed_singleshot(component_id: &str, update_type: UpdateType) -> EcuStatu
     }
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn removal_node_reset_is_witnessed_by_the_reboot_not_by_readiness() {
     // Field bug: a committed Removal (disable) that requires a node reset was
@@ -1191,6 +1227,7 @@ async fn removal_node_reset_is_witnessed_by_the_reboot_not_by_readiness() {
     assert!(ecus[0].error.is_none(), "got {:?}", ecus[0].error);
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn node_reset_tolerates_the_restart_call_dying_mid_request() {
     // The device reboots kernel-direct, so the restart PUT's connection dies
@@ -1217,6 +1254,7 @@ async fn node_reset_tolerates_the_restart_call_dying_mid_request() {
 /// returned flag; the next `down_requests` requests then die with no reply (the
 /// same connection drop `Restart::DropsConnection` plays — a connect-level
 /// failure to the client). `u32::MAX` ⇒ this base never answers again.
+#[cfg(feature = "dialect-legacy")]
 async fn serve_node_that_goes_away(
     backends: HashMap<String, Arc<dyn DiagnosticBackend>>,
     node_boot: Arc<AtomicU32>,
@@ -1260,11 +1298,13 @@ async fn serve_node_that_goes_away(
 
 /// Answers `before` until the node restart was issued, `after` from then on —
 /// the caller's view of where the device answers.
+#[cfg(feature = "dialect-legacy")]
 struct MovesOnRestart {
     restarted: Arc<AtomicBool>,
     before: String,
     after: Option<String>,
 }
+#[cfg(feature = "dialect-legacy")]
 #[async_trait]
 impl BaseResolver for MovesOnRestart {
     async fn resolve(&self) -> Option<String> {
@@ -1279,6 +1319,7 @@ impl BaseResolver for MovesOnRestart {
 /// A committed singleshot `rt` declaring `requires_ecu_reset` on node A, which
 /// goes away on the node restart; the same component answers ready on node B
 /// (another 127.0.0.1 port) with the rotated node boot id.
+#[cfg(feature = "dialect-legacy")]
 async fn node_moving_to_another_base() -> (String, String, Arc<AtomicBool>) {
     let node_boot = Arc::new(AtomicU32::new(1));
     let rt_a = Arc::new(TestBackend::new("rt").with_node_boot(node_boot.clone()));
@@ -1295,6 +1336,7 @@ async fn node_moving_to_another_base() -> (String, String, Arc<AtomicBool>) {
     (url_a, url_b, restarted)
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn device_moves_to_another_base_after_the_node_restart() {
     // Field bug: the device serves http while unprovisioned and https only after
@@ -1321,6 +1363,7 @@ async fn device_moves_to_another_base_after_the_node_restart() {
     );
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn device_moving_base_without_a_resolver_fails_the_witness() {
     // Pins the behaviour without a resolver: the base is fixed, so the dead
@@ -1340,6 +1383,7 @@ async fn device_moving_base_without_a_resolver_fails_the_witness() {
     assert_eq!(eng.server_url(), url_a);
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn resolver_answering_nowhere_keeps_polling_the_old_base() {
     // A resolver that cannot place the device yet (None) changes nothing: the
@@ -1370,6 +1414,7 @@ async fn resolver_answering_nowhere_keeps_polling_the_old_base() {
 /// (`PUT /vehicle/v1/components/{id}/status/restart`). None of them touches the
 /// backend, so the component's heartbeat boot id never rotates — the witness
 /// must come from the server going down, or not at all.
+#[cfg(feature = "dialect-legacy")]
 #[derive(Clone, Copy)]
 enum ComponentRestart {
     /// Answers the restart, then the whole server process goes away for good.
@@ -1382,6 +1427,7 @@ enum ComponentRestart {
 
 /// Serve the real sovd-api, playing the component restart per `restart`. The
 /// returned flag is set once the restart was requested.
+#[cfg(feature = "dialect-legacy")]
 async fn serve_component_restart(
     backends: HashMap<String, Arc<dyn DiagnosticBackend>>,
     restart: ComponentRestart,
@@ -1428,6 +1474,7 @@ async fn serve_component_restart(
 /// component restart per `restart`; the same component answers ready on server B
 /// (another 127.0.0.1 port) with the SAME node boot id and the SAME heartbeat
 /// boot id — the node did not reboot and the component shows no fresh lifetime.
+#[cfg(feature = "dialect-legacy")]
 async fn component_restart_bouncing_the_server(
     restart: ComponentRestart,
 ) -> (String, String, Arc<AtomicBool>) {
@@ -1447,6 +1494,7 @@ async fn component_restart_bouncing_the_server(
 }
 
 /// The engine with a SHORT local-reset budget (see `engine_with_reset_budget`).
+#[cfg(feature = "dialect-legacy")]
 fn engine_with_local_reset_budget(server_url: &str, local_reset_secs: u64) -> FlashEngine {
     FlashEngine::new(
         server_url.to_string(),
@@ -1461,6 +1509,7 @@ fn engine_with_local_reset_budget(server_url: &str, local_reset_secs: u64) -> Fl
     )
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn component_restart_that_bounces_the_server_to_another_base_is_witnessed() {
     // Field bug on target hardware: an old server answers the hsm component restart by
@@ -1490,6 +1539,7 @@ async fn component_restart_that_bounces_the_server_to_another_base_is_witnessed(
     );
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn component_restart_tolerates_the_restart_call_dying_mid_request() {
     // The server process restart can beat the restart response out the door:
@@ -1512,6 +1562,7 @@ async fn component_restart_tolerates_the_restart_call_dying_mid_request() {
     assert_eq!(eng.server_url(), url_b);
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn component_restart_moving_base_without_a_resolver_fails_the_witness() {
     // Pins that the resolver is what follows the move: without one the dead
@@ -1532,6 +1583,7 @@ async fn component_restart_moving_base_without_a_resolver_fails_the_witness() {
     assert_eq!(eng.server_url(), url_a);
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn component_restart_with_the_server_never_down_is_not_witnessed() {
     // No false witness: the server stays up and the component shows no fresh
@@ -1558,6 +1610,7 @@ async fn component_restart_with_the_server_never_down_is_not_witnessed() {
     assert_eq!(eng.server_url(), url_a);
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn mixed_reset_group_witnesses_the_non_removal_component() {
     // A group of one Removal + one firmware singleshot: the firmware component is
@@ -1596,6 +1649,7 @@ async fn mixed_reset_group_witnesses_the_non_removal_component() {
     assert!(ecus.iter().all(|e| e.error.is_none()), "got {ecus:?}");
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn removal_node_reset_fails_closed_when_the_node_never_reboots() {
     // Fail-closed: dropping the ready-conjunct for a removal must NOT turn the
@@ -1720,6 +1774,7 @@ async fn engine_guard_allows_all_rollbackable() {
         .is_ok());
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn node_reboot_step_commits_via_node_verdict_not_per_component() {
     // saka's directive: on a node-reboot step the orchestrator must NOT commit
@@ -1802,6 +1857,7 @@ async fn node_reboot_step_commits_via_node_verdict_not_per_component() {
     assert_eq!(*backend.flash_state.read(), FlashState::Complete);
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn node_reboot_step_rolls_back_via_node_verdict() {
     // The rollback twin of `node_reboot_step_commits_via_node_verdict_not_per_component`:
@@ -1853,12 +1909,14 @@ async fn node_reboot_step_rolls_back_via_node_verdict() {
 }
 
 /// One POST a node-verdict chain stub received: the operation id and its body.
+#[cfg(feature = "dialect-legacy")]
 type NodeVerdictPost = (String, serde_json::Value);
 
 /// Serve the real sovd-api plus node-verdict op stubs for `chain`: every op but the
 /// last answers 404 (a host predating it), the last one serves the verdict. The
 /// serving stub echoes the nonce flattened at the top level and reports `vm1` under
 /// `acted_key`. Returns the base URL + every POST in arrival order.
+#[cfg(feature = "dialect-legacy")]
 async fn serve_node_verdict_chain(
     chain: &'static [&'static str],
     acted_key: &'static str,
@@ -1874,6 +1932,7 @@ async fn serve_node_verdict_chain(
 /// Serve the real sovd-api plus node-verdict op stubs: each `refused` op answers its
 /// status, then `served` (if any) serves the verdict as in
 /// [`serve_node_verdict_chain`]. Returns the base URL + every POST in arrival order.
+#[cfg(feature = "dialect-legacy")]
 async fn serve_node_verdict_hops(
     refused: Vec<(&'static str, axum::http::StatusCode)>,
     served: Option<&'static str>,
@@ -1934,10 +1993,12 @@ async fn serve_node_verdict_hops(
 }
 
 /// The operation ids of `posts`, in arrival order.
+#[cfg(feature = "dialect-legacy")]
 fn post_ops(posts: &RwLock<Vec<NodeVerdictPost>>) -> Vec<String> {
     posts.read().iter().map(|(op, _)| op.clone()).collect()
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn node_verdict_falls_back_to_x_update_verdict_on_404() {
     // A machine manager before v0.1.19 answers 404 on `x-update-commit`; the
@@ -1960,6 +2021,7 @@ async fn node_verdict_falls_back_to_x_update_verdict_on_404() {
     assert_eq!(ecus[0].state, EcuState::Committed);
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn node_verdict_rollback_falls_back_to_x_update_verdict_on_404() {
     // The rollback twin: 404 on `x-update-rollback` ⇒ one `x-update-verdict` rollback.
@@ -1980,6 +2042,7 @@ async fn node_verdict_rollback_falls_back_to_x_update_verdict_on_404() {
     assert_eq!(ecus[0].state, EcuState::RolledBack);
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn node_verdict_falls_back_to_x_ota_commit_trials_on_404() {
     // A host predating the x-update aliases answers 404 on `x-update-commit` and on
@@ -2003,6 +2066,7 @@ async fn node_verdict_falls_back_to_x_ota_commit_trials_on_404() {
     assert_eq!(ecus[0].state, EcuState::Committed);
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn node_verdict_falls_back_to_x_ota_rollback_trials_on_404() {
     // The rollback twin: 404 on `x-update-rollback` and `x-update-verdict` ⇒ one
@@ -2033,6 +2097,7 @@ async fn node_verdict_falls_back_to_x_ota_rollback_trials_on_404() {
     assert_eq!(ecus[0].state, EcuState::RolledBack);
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn node_verdict_falls_back_to_x_update_verdict_on_401() {
     // A server predating `x-update-commit` scopes its path as `operations:execute`,
@@ -2054,6 +2119,7 @@ async fn node_verdict_falls_back_to_x_update_verdict_on_401() {
     assert_eq!(ecus[0].state, EcuState::Committed);
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn node_verdict_rollback_falls_back_to_x_update_verdict_on_403() {
     // The 403 flavour of the same refusal on `x-update-rollback`.
@@ -2073,6 +2139,7 @@ async fn node_verdict_rollback_falls_back_to_x_update_verdict_on_403() {
     assert_eq!(ecus[0].state, EcuState::RolledBack);
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn node_verdict_fails_when_every_op_is_refused() {
     // A genuine auth failure: every op answers 401. The walk ends at the last op and
@@ -2110,6 +2177,7 @@ async fn node_verdict_fails_when_every_op_is_refused() {
 /// Build a node-verdict mock whose commit handler echoes a nonce chosen by
 /// `echo_for(attempt_index, sent_nonce)` and counts hits — for the replay-retry
 /// tests. Returns the base URL + the hit counter.
+#[cfg(feature = "dialect-legacy")]
 async fn serve_nonce_echo_verdict(
     backends: HashMap<String, Arc<dyn DiagnosticBackend>>,
     echo_for: impl Fn(u32, String) -> String + Clone + Send + Sync + 'static,
@@ -2176,6 +2244,7 @@ fn activated_vm1() -> Vec<EcuStatus> {
     }]
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn node_verdict_retries_once_on_nonce_mismatch_then_succeeds() {
     // The field bug: a pooled connection answered a verdict POST with a PRIOR
@@ -2205,6 +2274,7 @@ async fn node_verdict_retries_once_on_nonce_mismatch_then_succeeds() {
     assert_eq!(ecus[0].state, EcuState::Committed);
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn node_verdict_fails_after_one_retry_on_persistent_replay() {
     // A persistent replay (every response echoes a WRONG nonce) fails after the
@@ -2234,6 +2304,7 @@ async fn node_verdict_fails_after_one_retry_on_persistent_replay() {
     );
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn commit_trials_does_not_clear_owed_reboot_gate_reflash_refused_cleanly() {
     // Field scenario: campaign 1 flashes "host" (banked, requires_ecu_reset) and
@@ -2552,4 +2623,481 @@ async fn run_campaign_unhealthy_step_rolls_back_and_aborts() {
     );
     // The step's trial was rolled back — never left committed on a bad baseline.
     assert_eq!(*b1.flash_state.read(), FlashState::RolledBack);
+}
+
+// =============================================================================
+// SOVD dialects — every request on the engine's tree, no fallback across trees
+// =============================================================================
+
+/// Serve the real sovd-api for `backends` — as node `hpc` (members only in the
+/// node form on `/v1`) when `node` — with the embedder's root-form `routes`
+/// merged in, logging every request as `"METHOD path"`. With
+/// `refuse_first_open`, the first `/updates` open is refused "in trial mode"
+/// and `x-ota-force-rollback` answers 204 (the trial-recovery wire). A PUT whose
+/// path ends with `fail_put` answers 500.
+async fn serve_logged(
+    backends: HashMap<String, Arc<dyn DiagnosticBackend>>,
+    node: bool,
+    routes: axum::Router,
+    refuse_first_open: bool,
+    fail_put: Option<&'static str>,
+) -> (String, Arc<RwLock<Vec<String>>>) {
+    use axum::response::IntoResponse;
+    let mut state = sovd_api::AppState::new(backends);
+    if node {
+        state = state
+            .with_node(sovd_api::NodeTopology::new("hpc", "test node"))
+            .unwrap();
+    }
+    let router = sovd_api::create_router(state.clone()).merge(routes);
+    let log = Arc::new(RwLock::new(Vec::<String>::new()));
+    let opens = Arc::new(AtomicU32::new(0));
+    let log_l = log.clone();
+    let app = sovd_api::with_node_topology(router, &state).layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let (log, opens) = (log_l.clone(), opens.clone());
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                log.write().push(format!("{method} {path}"));
+                if method == axum::http::Method::PUT && fail_put.is_some_and(|s| path.ends_with(s))
+                {
+                    return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "failed")
+                        .into_response();
+                }
+                if refuse_first_open {
+                    if method == axum::http::Method::PUT && path.ends_with("/x-ota-force-rollback")
+                    {
+                        return axum::http::StatusCode::NO_CONTENT.into_response();
+                    }
+                    if method == axum::http::Method::POST
+                        && path.ends_with("/updates")
+                        && opens.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        return (
+                            axum::http::StatusCode::CONFLICT,
+                            "start_flash refused: bank set is in trial mode",
+                        )
+                            .into_response();
+                    }
+                }
+                next.run(req).await
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    (format!("http://127.0.0.1:{port}"), log)
+}
+
+/// One `vm1` backend.
+fn vm1_backend() -> HashMap<String, Arc<dyn DiagnosticBackend>> {
+    let mut backends: HashMap<String, Arc<dyn DiagnosticBackend>> = HashMap::new();
+    backends.insert("vm1".into(), Arc::new(TestBackend::new("vm1")));
+    backends
+}
+
+/// The logged requests whose line contains `needle`.
+fn logged(log: &RwLock<Vec<String>>, needle: &str) -> Vec<String> {
+    log.read()
+        .iter()
+        .filter(|l| l.contains(needle))
+        .cloned()
+        .collect()
+}
+
+/// Every logged request is on `/v1`: the discovery listing, or the node form
+/// under `/v1/components/{node}` when `node` is set (never a flat or root form,
+/// never the legacy tree).
+#[cfg(feature = "dialect-v1")]
+fn assert_v1_only(log: &RwLock<Vec<String>>, node: Option<&str>) {
+    for line in log.read().iter() {
+        let path = line.split_once(' ').unwrap().1;
+        let ok = match node {
+            Some(node) => {
+                path == "/v1/components" || path.starts_with(&format!("/v1/components/{node}/"))
+            }
+            None => path.starts_with("/v1/"),
+        };
+        assert!(ok, "request off the engine's tree: {line}");
+    }
+}
+
+/// A node `x-update-state` route at `path` answering a confirmed trial of `vm1`,
+/// wrapped as a `/v1` `ReadValue` when `read_value`.
+fn trial_state_route(path: &str, read_value: bool) -> axum::Router {
+    let state = serde_json::json!({ "phase": "Trial", "components": ["vm1"] });
+    let body = if read_value {
+        serde_json::json!({ "id": "x-update-state", "data": state })
+    } else {
+        state
+    };
+    axum::Router::new().route(
+        path,
+        axum::routing::get(move || async move { axum::Json(body) }),
+    )
+}
+
+/// Stage `vm1` on `dialect` against a device whose first open is refused "in
+/// trial mode" and that serves `routes`; the result and the request log.
+async fn trial_recovery_on(
+    dialect: Dialect,
+    node: bool,
+    routes: axum::Router,
+) -> (
+    Result<Vec<EcuStatus>, EngineError>,
+    Arc<RwLock<Vec<String>>>,
+) {
+    let (url, log) = serve_logged(vm1_backend(), node, routes, true, None).await;
+    let result = engine(&url)
+        .with_dialect(dialect)
+        .stage_all(&plan(&[("vm1", &[0xDE, 0xAD])]))
+        .await;
+    (result, log)
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_node_update_state_is_read_in_the_node_form_and_unwrapped() {
+    // On a node server the probe is `{node}/data/x-update-state`, answered as a
+    // `ReadValue`: its `data` is the state, which confirms the trial.
+    let (result, log) = trial_recovery_on(
+        Dialect::V1,
+        true,
+        trial_state_route("/v1/data/x-update-state", true),
+    )
+    .await;
+    let statuses = result.expect("confirmed in-trial ⇒ rollback + reopen succeeds");
+    assert_ne!(statuses[0].state, EcuState::Failed, "{statuses:?}");
+    assert_eq!(
+        logged(&log, "update-state"),
+        ["GET /v1/components/hpc/data/x-update-state"]
+    );
+    assert_eq!(logged(&log, "x-ota-force-rollback").len(), 1);
+    assert_v1_only(&log, Some("hpc"));
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_flat_update_state_is_read_at_the_root_and_unwrapped() {
+    let (result, log) = trial_recovery_on(
+        Dialect::V1,
+        false,
+        trial_state_route("/v1/data/x-update-state", true),
+    )
+    .await;
+    let statuses = result.expect("confirmed in-trial ⇒ rollback + reopen succeeds");
+    assert_ne!(statuses[0].state, EcuState::Failed, "{statuses:?}");
+    assert_eq!(
+        logged(&log, "update-state"),
+        ["GET /v1/data/x-update-state"]
+    );
+    assert_eq!(logged(&log, "x-ota-force-rollback").len(), 1);
+    assert_v1_only(&log, None);
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_update_state_404_does_not_fall_back_to_x_ota_update_state() {
+    // Only the x-ota name is served: on `/v1` the 404 is the answer — one probe,
+    // no rollback, the refusal surfaced.
+    let (result, log) = trial_recovery_on(
+        Dialect::V1,
+        false,
+        trial_state_route("/v1/data/x-ota-update-state", true),
+    )
+    .await;
+    let msg = result.unwrap_err().to_string();
+    assert!(
+        msg.contains("x-update-state: HTTP 404") && msg.contains("not auto-rolling back"),
+        "{msg}"
+    );
+    assert_eq!(
+        logged(&log, "update-state"),
+        ["GET /v1/data/x-update-state"]
+    );
+    assert!(logged(&log, "x-ota-force-rollback").is_empty());
+}
+
+#[cfg(feature = "dialect-legacy")]
+#[tokio::test]
+async fn legacy_update_state_404_falls_back_to_x_ota_update_state() {
+    // The legacy half: the bare state at the root, and the old-server fallback.
+    let (result, log) = trial_recovery_on(
+        Dialect::Legacy,
+        false,
+        trial_state_route("/vehicle/v1/data/x-ota-update-state", false),
+    )
+    .await;
+    let statuses = result.expect("legacy-confirmed in-trial ⇒ rollback + reopen succeeds");
+    assert_ne!(statuses[0].state, EcuState::Failed, "{statuses:?}");
+    assert_eq!(
+        logged(&log, "update-state"),
+        [
+            "GET /vehicle/v1/data/x-update-state",
+            "GET /vehicle/v1/data/x-ota-update-state"
+        ]
+    );
+    assert_eq!(logged(&log, "x-ota-force-rollback").len(), 1);
+}
+
+/// Stage a `vm1` whose `prepare` fails after the open, on `dialect`: the request
+/// log (the failure aborts the session with a DELETE).
+async fn aborted_staging_on(dialect: Dialect, node: bool) -> Arc<RwLock<Vec<String>>> {
+    let (url, log) = serve_logged(
+        vm1_backend(),
+        node,
+        axum::Router::new(),
+        false,
+        Some("/prepare"),
+    )
+    .await;
+    let result = engine(&url)
+        .with_dialect(dialect)
+        .stage_all(&plan(&[("vm1", &[0xDE, 0xAD])]))
+        .await;
+    assert!(result.is_err(), "staging must fail");
+    log
+}
+
+/// The one DELETE of `log`, checked to address an update under `member`.
+fn the_abort(log: &RwLock<Vec<String>>, member: &str) {
+    let deletes = logged(log, "DELETE ");
+    assert_eq!(deletes.len(), 1, "{deletes:?}");
+    let prefix = format!("DELETE {member}/updates/");
+    assert!(
+        deletes[0].starts_with(&prefix) && deletes[0].len() > prefix.len(),
+        "{deletes:?} is not under {member}"
+    );
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_node_abort_deletes_the_update_in_the_member_form() {
+    let log = aborted_staging_on(Dialect::V1, true).await;
+    the_abort(&log, "/v1/components/hpc/subcomponents/vm1");
+    assert_v1_only(&log, Some("hpc"));
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_flat_abort_deletes_the_update_in_the_flat_form() {
+    let log = aborted_staging_on(Dialect::V1, false).await;
+    the_abort(&log, "/v1/components/vm1");
+    assert_v1_only(&log, None);
+}
+
+#[cfg(feature = "dialect-legacy")]
+#[tokio::test]
+async fn legacy_abort_deletes_the_update_on_the_legacy_tree() {
+    let log = aborted_staging_on(Dialect::Legacy, false).await;
+    the_abort(&log, "/vehicle/v1/components/vm1");
+}
+
+/// Node-verdict op stubs at root-form `paths`: each answers `status`, or, for
+/// `None`, a completed commit of `vm1` echoing the nonce.
+fn verdict_routes(ops: &[(&'static str, Option<axum::http::StatusCode>)]) -> axum::Router {
+    use axum::response::IntoResponse;
+    let mut router = axum::Router::new();
+    for &(path, status) in ops {
+        router = router.route(
+            path,
+            axum::routing::post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    if let Some(status) = status {
+                        return (status, "refused").into_response();
+                    }
+                    axum::Json(serde_json::json!({
+                        "execution_id": "exec-1",
+                        "operation_id": "x-update-commit",
+                        "status": "completed",
+                        "result": { "committed": ["vm1"], "skipped": [] },
+                        "started_at": chrono::Utc::now().to_rfc3339(),
+                        "nonce": body["nonce"],
+                    }))
+                    .into_response()
+                },
+            ),
+        );
+    }
+    router
+}
+
+/// Commit an activated `vm1` with the node verdict on `dialect`; the result and
+/// the logged verdict POSTs.
+async fn node_commit_on(
+    dialect: Dialect,
+    node: bool,
+    routes: axum::Router,
+) -> (Result<(), EngineError>, Arc<RwLock<Vec<String>>>) {
+    let (url, log) = serve_logged(vm1_backend(), node, routes, false, None).await;
+    let mut ecus = activated_vm1();
+    let result = force_reset_engine(url)
+        .with_dialect(dialect)
+        .commit_all(&mut ecus)
+        .await;
+    (result, log)
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_node_verdict_is_posted_in_the_node_form() {
+    let (result, log) = node_commit_on(
+        Dialect::V1,
+        true,
+        verdict_routes(&[("/v1/operations/x-update-commit/executions", None)]),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(
+        logged(&log, "POST "),
+        ["POST /v1/components/hpc/operations/x-update-commit/executions"]
+    );
+    assert_v1_only(&log, Some("hpc"));
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_flat_node_verdict_is_posted_at_the_root() {
+    let (result, log) = node_commit_on(
+        Dialect::V1,
+        false,
+        verdict_routes(&[("/v1/operations/x-update-commit/executions", None)]),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(
+        logged(&log, "POST "),
+        ["POST /v1/operations/x-update-commit/executions"]
+    );
+    assert_v1_only(&log, None);
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_node_verdict_404_does_not_fall_back() {
+    // Only the old-server ops are served: on `/v1` the 404 is the error.
+    let (result, log) = node_commit_on(
+        Dialect::V1,
+        true,
+        verdict_routes(&[
+            ("/v1/operations/x-update-verdict/executions", None),
+            ("/v1/operations/x-ota-commit-trials/executions", None),
+        ]),
+    )
+    .await;
+    let msg = result.unwrap_err().to_string();
+    assert!(msg.contains("x-update-commit: HTTP 404"), "{msg}");
+    assert_eq!(
+        logged(&log, "POST "),
+        ["POST /v1/components/hpc/operations/x-update-commit/executions"]
+    );
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_node_verdict_401_does_not_fall_back() {
+    let (result, log) = node_commit_on(
+        Dialect::V1,
+        false,
+        verdict_routes(&[
+            (
+                "/v1/operations/x-update-commit/executions",
+                Some(axum::http::StatusCode::UNAUTHORIZED),
+            ),
+            ("/v1/operations/x-update-verdict/executions", None),
+        ]),
+    )
+    .await;
+    let msg = result.unwrap_err().to_string();
+    assert!(msg.contains("x-update-commit: HTTP 401"), "{msg}");
+    assert_eq!(
+        logged(&log, "POST "),
+        ["POST /v1/operations/x-update-commit/executions"]
+    );
+}
+
+#[cfg(feature = "dialect-legacy")]
+#[tokio::test]
+async fn legacy_node_verdict_404_falls_back() {
+    // The legacy half: the root of the legacy tree, and the old-server walk.
+    let (result, log) = node_commit_on(
+        Dialect::Legacy,
+        false,
+        verdict_routes(&[("/vehicle/v1/operations/x-update-verdict/executions", None)]),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(
+        logged(&log, "POST "),
+        [
+            "POST /vehicle/v1/operations/x-update-commit/executions",
+            "POST /vehicle/v1/operations/x-update-verdict/executions"
+        ]
+    );
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_discovery_failure_fails_the_request_without_falling_back() {
+    // A server without `/v1`: discovery fails, and the engine sends nothing else
+    // (no legacy request, no flat guess).
+    let log = Arc::new(RwLock::new(Vec::<String>::new()));
+    let log_l = log.clone();
+    let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        let log = log_l.clone();
+        async move {
+            log.write()
+                .push(format!("{} {}", req.method(), req.uri().path()));
+            axum::http::StatusCode::NOT_FOUND
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut ecus = activated_vm1();
+    let err = force_reset_engine(url)
+        .with_dialect(Dialect::V1)
+        .commit_all(&mut ecus)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("node discovery"), "{err}");
+    assert_eq!(*log.read(), ["GET /v1/components"]);
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_node_server_full_flash_end_to_end() {
+    // guard → stage → local reset → commit against the real sovd-api as node
+    // `hpc`: every request in the node form, the node discovered once.
+    let backend = Arc::new(TestBackend::new("ecu1"));
+    let mut backends: HashMap<String, Arc<dyn DiagnosticBackend>> = HashMap::new();
+    backends.insert("ecu1".into(), backend.clone());
+    let (url, log) = serve_logged(backends, true, axum::Router::new(), false, None).await;
+    let report = engine(&url)
+        .with_dialect(Dialect::V1)
+        .run(plan(&[("ecu1", &[0xDE, 0xAD])]))
+        .await
+        .unwrap();
+    assert_eq!(report.ecus[0].state, EcuState::Committed);
+    assert_eq!(*backend.flash_state.read(), FlashState::Committed);
+    assert_eq!(
+        logged(&log, "GET /v1/components/hpc/subcomponents")
+            .iter()
+            .filter(|l| l.ends_with("/subcomponents"))
+            .count(),
+        1,
+        "the node is discovered once"
+    );
+    assert_eq!(
+        log.read()
+            .iter()
+            .filter(|l| *l == "GET /v1/components")
+            .count(),
+        1
+    );
+    assert!(!logged(&log, "/subcomponents/ecu1/updates").is_empty());
+    assert_v1_only(&log, Some("hpc"));
 }
