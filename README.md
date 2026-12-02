@@ -81,7 +81,9 @@ let orchestrator = CampaignOrchestrator::new(CampaignConfig {
     // valid token. None → unauthenticated (device may not enforce auth yet).
     sovd_token: Some(jwt),
     insecure: false,
-});
+})
+// The SOVD tree to speak; default `Dialect::default()` (legacy when built in).
+.with_dialect(Dialect::V1);
 
 // Flash all ECUs to trial
 let result = orchestrator.flash_all(vec![
@@ -96,6 +98,21 @@ let result = orchestrator.flash_all(vec![
 // Health check... then commit or rollback
 orchestrator.commit_all(&result.ecus).await?;
 ```
+
+### SOVD dialect
+
+A device serves the legacy tree (`/vehicle/v1`, flat) and/or the ISO 17978-3
+tree (`/v1`; on a node server hierarchical, its members at
+`/v1/components/{node}/subcomponents/{id}`). The engine speaks one of them,
+chosen per engine (`FlashEngine::with_dialect`, `CampaignOrchestrator::with_dialect`,
+`--dialect legacy|v1` or `SUMO_SOVD_DIALECT` on the CLIs); on `/v1` it discovers
+the node once and sends every request in its form. There is no fallback between
+the trees, and the old-server fallbacks (`x-ota-update-state`, `x-update-verdict`,
+the `x-ota-*-trials` ops) are the legacy tree's only.
+
+Each crate has the Cargo features `dialect-legacy` and `dialect-v1` (both
+default), forwarded to `sovd-client`. A build with one of them leaves the other
+tree out entirely, e.g. `cargo build --no-default-features --features dialect-v1`.
 
 ## Multi-ECU Simulation
 

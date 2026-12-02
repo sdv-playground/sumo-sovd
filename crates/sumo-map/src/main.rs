@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use manifest::{diff_inventory, load_pubkey, Diff, InstalledManifest, Release, VerifyStatus};
 use serde::Serialize;
-use sovd_client::{SovdClient, SovdClientError};
+use sovd_client::{Dialect, SovdClient, SovdClientError};
 
 /// The SOVD vendor data point that carries the committed bank's signed IVD
 /// manifest (§17). Vendor-namespaced; lives entirely in vm-mgr.
@@ -24,7 +24,7 @@ const INSTALLED_MANIFEST_PARAM_ID: &str = "x-ota-installed-manifest";
     name = "sumo-map",
     about = "Inventory installed software per VM via the x-ota-installed-manifest SOVD read",
     long_about = "Reads the signed IVD manifest each VM serves at \
-        GET /vehicle/v1/components/{vm}/data/x-ota-installed-manifest, verifies it \
+        GET {component}/data/x-ota-installed-manifest (on the tree --dialect names), verifies it \
         against the device's ivd-signing public key, prints the per-file inventory, \
         and (with --release) diffs the installed set against a release to show what \
         would need flashing. Contract: sovd-vm-app-installation.md §17."
@@ -33,6 +33,11 @@ struct Cli {
     /// SOVD server base URL (e.g. http://device:9080).
     #[arg(long)]
     server: String,
+
+    /// SOVD tree to speak: `legacy`, or `v1` (the ISO 17978-3 tree; the node the
+    /// server presents is discovered). There is no fallback between them.
+    #[arg(long, env = "SUMO_SOVD_DIALECT", default_value_t = Dialect::default())]
+    dialect: Dialect,
 
     /// Narrow to a single component / VM id (default: all components).
     #[arg(long)]
@@ -71,7 +76,10 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     let client = SovdClient::new(&cli.server)
-        .with_context(|| format!("create SOVD client for {}", cli.server))?;
+        .with_context(|| format!("create SOVD client for {}", cli.server))?
+        .with_dialect(cli.dialect)
+        .await
+        .with_context(|| format!("resolve the {} tree on {}", cli.dialect, cli.server))?;
 
     // --pubkey: load the ivd-signing public key once, up front.
     let pubkey = match &cli.pubkey {

@@ -12,10 +12,12 @@ extend it as your mapping workflow grows.
 For each VM (SOVD component) it issues the vendor SOVD data read
 
 ```
-GET /vehicle/v1/components/{vm}/data/x-ota-installed-manifest
+GET {component}/data/x-ota-installed-manifest
 ```
 
-whose `value` is the running/committed bank's **signed IVD manifest**:
+on the tree `--dialect` names (`legacy`: `/vehicle/v1/components/{vm}`; `v1`:
+`/v1/components/{vm}`, or `/v1/components/{node}/subcomponents/{vm}` on a node
+server), whose value is the running/committed bank's **signed IVD manifest**:
 
 ```json
 {
@@ -40,13 +42,14 @@ manifest and the DIDs can never disagree. A VM with no committed manifest
 ## Usage
 
 ```
-sumo-map --server <sovd-url> [--component <id>] [--pubkey <p256-pub.pem|der>] \
+sumo-map --server <sovd-url> [--dialect legacy|v1] [--component <id>] [--pubkey <p256-pub.pem|der>] \
          [--release <release.json>] [--json]
 ```
 
 | Flag | Meaning |
 |------|---------|
 | `--server <url>`    | SOVD server base URL (e.g. `http://device:9080`). Required. |
+| `--dialect <tree>`  | `legacy` or `v1` (env `SUMO_SOVD_DIALECT`); default the build's default (legacy when built in). |
 | `--component <id>`  | Narrow to one VM; default is every component. |
 | `--pubkey <file>`   | `ivd-signing` public key (PEM or DER) — verifies each manifest's signature. |
 | `--release <file>`  | Release JSON `{ "files": [ { "path", "sha256" }, … ] }` to diff against. |

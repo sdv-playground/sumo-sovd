@@ -19,7 +19,7 @@ use tracing::info;
 use crate::error::OrchestratorError;
 
 pub use sumo_sovd_flash_engine::{
-    EcuState, EcuStatus, NoAuth, StaticToken, TokenSource, UpdateType,
+    Dialect, EcuState, EcuStatus, NoAuth, StaticToken, TokenSource, UpdateType,
 };
 use sumo_sovd_flash_engine::{
     EngineTimeouts, FlashEngine, FlashJob, FlashPlan, Payload, PayloadSource,
@@ -126,6 +126,13 @@ impl CampaignOrchestrator {
             None,
         );
         Self { config, engine }
+    }
+
+    /// Speak `dialect` to the device (default [`Dialect::default`]) — see
+    /// [`FlashEngine::with_dialect`].
+    pub fn with_dialect(mut self, dialect: Dialect) -> Self {
+        self.engine = self.engine.with_dialect(dialect);
+        self
     }
 
     /// Stage all ECU targets — flash each to AwaitingReboot via the engine.

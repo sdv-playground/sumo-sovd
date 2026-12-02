@@ -13,6 +13,8 @@ pub mod types;
 
 pub use engine::{BaseResolver, FlashEngine};
 pub use error::EngineError;
+/// The SOVD tree a [`FlashEngine`] speaks (see [`FlashEngine::with_dialect`]).
+pub use sovd_client::Dialect;
 pub use types::{
     CameUp, CampaignReport, CampaignStep, EcuState, EcuStatus, EngineTimeouts, FlashJob, FlashPlan,
     HealthCheck, NoAuth, Payload, PayloadSource, StaticToken, TokenSource, UpdateType,

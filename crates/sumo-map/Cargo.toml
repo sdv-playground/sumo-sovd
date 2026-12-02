@@ -11,13 +11,13 @@ path = "src/main.rs"
 
 [dependencies]
 # SOVD REST API client — same git source the orchestrator pins.
-sovd-client = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.15" }
+sovd-client = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.16", default-features = false }
 
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 # CLI
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -32,3 +32,9 @@ p256 = { version = "0.13", features = ["ecdsa", "pem"] }
 
 # Error handling
 anyhow = "1"
+
+[features]
+# The SOVD trees the binary can speak (`--dialect`), forwarded to sovd-client.
+default = ["dialect-legacy", "dialect-v1"]
+dialect-legacy = ["sovd-client/dialect-legacy"]
+dialect-v1 = ["sovd-client/dialect-v1"]

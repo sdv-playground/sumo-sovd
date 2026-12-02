@@ -10,20 +10,17 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use sovd_client::flash::FlashClient;
 use sumo_onboard::error::Sum2Error;
 use sumo_onboard::platform::PlatformOps;
 use tracing::info;
 
-/// Maps component IDs to SOVD flash clients + staged payloads.
+/// Maps component IDs to staged payloads.
 #[allow(dead_code)]
 pub struct SovdPlatformOps {
     server_url: String,
     gateway_id: Option<String>,
     /// Pre-staged payloads keyed by URI (integrated or fetched)
     payloads: RefCell<HashMap<String, Vec<u8>>>,
-    /// Flash clients per component (created lazily)
-    flash_clients: RefCell<HashMap<String, FlashClient>>,
     /// Written data per component
     written: RefCell<HashMap<String, Vec<u8>>>,
 }
@@ -34,7 +31,6 @@ impl SovdPlatformOps {
             server_url: server_url.to_string(),
             gateway_id,
             payloads: RefCell::new(HashMap::new()),
-            flash_clients: RefCell::new(HashMap::new()),
             written: RefCell::new(HashMap::new()),
         }
     }
@@ -47,22 +43,6 @@ impl SovdPlatformOps {
     /// Get written data for a component.
     pub fn get_written(&self, component_id: &str) -> Option<Vec<u8>> {
         self.written.borrow().get(component_id).cloned()
-    }
-
-    #[allow(dead_code)]
-    fn get_or_create_flash_client(&self, component_id: &str) -> Result<FlashClient, Sum2Error> {
-        let mut clients = self.flash_clients.borrow_mut();
-        if let Some(client) = clients.get(component_id) {
-            return Ok(client.clone());
-        }
-        let client = if let Some(ref gw) = self.gateway_id {
-            FlashClient::for_sovd_sub_entity(&self.server_url, gw, component_id)
-        } else {
-            FlashClient::for_sovd(&self.server_url, component_id)
-        }
-        .map_err(|_| Sum2Error::CallbackFailed)?;
-        clients.insert(component_id.to_string(), client.clone());
-        Ok(client)
     }
 }
 
