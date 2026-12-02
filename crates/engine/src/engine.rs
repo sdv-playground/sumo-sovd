@@ -1252,6 +1252,16 @@ async fn collect_results(
 
 #[cfg(test)]
 mod tests {
+    /// The verdict futures are spawned onto multi-threaded runtimes by callers:
+    /// they must stay `Send` in every dialect build.
+    fn verdict_futures_are_send(engine: &super::FlashEngine, ecus: &mut [super::EcuStatus]) {
+        fn is_send<T: Send>(_: T) {}
+        is_send(engine.commit_node_trials());
+        is_send(engine.rollback_node_trials());
+        is_send(engine.commit_all(ecus));
+    }
+    const _: fn(&super::FlashEngine, &mut [super::EcuStatus]) = verdict_futures_are_send;
+
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 

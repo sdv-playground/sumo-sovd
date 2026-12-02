@@ -1472,7 +1472,7 @@ async fn walk_old_verdict_ops(
     verdict: NodeVerdict,
     mut op_id: &'static str,
     (mut status, mut body): (reqwest::StatusCode, String),
-    post: &dyn Fn(&str) -> reqwest::RequestBuilder,
+    post: &(dyn Fn(&str) -> reqwest::RequestBuilder + Sync),
     token: &str,
 ) -> Result<(&'static str, (reqwest::StatusCode, String)), EngineError> {
     loop {
