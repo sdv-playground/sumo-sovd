@@ -9,8 +9,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
-use sovd_client::flash::{FlashClient, FlashConfig, FlashError};
-use sovd_client::{OperationExecution, OperationStatus, Paths, SovdClient, SovdClientError};
+use sovd_client::flash::{FlashClient, FlashConfig, FlashError, UpdateStatusBody};
+use sovd_client::{
+    OperationExecution, OperationStatus, Paths, SovdClient, SovdClientError, VerdictScope,
+};
 use sovd_core::EntityStatus;
 use sumo_crypto::RustCryptoBackend;
 use sumo_onboard::Validator;
@@ -18,25 +20,46 @@ use tracing::{debug, info, warn};
 
 use crate::engine::BaseResolver;
 use crate::error::EngineError;
-use crate::types::{FlashJob, PayloadSource, UpdateType};
+use crate::types::{FlashJob, PayloadSource, TokenSource, UpdateType};
+
+/// What one `stage_all` run shares with the staging of each of its components.
+pub(crate) struct StagingRun<'a> {
+    /// The engine's token source: the node token for a node rollback.
+    pub tokens: &'a dyn TokenSource,
+    /// `/v1`: the run already rolled back the node's pending trial. One node
+    /// rollback covers every member of the node transaction, so it is sent once.
+    pub node_trial_rolled_back: bool,
+    /// The update the current component's staging opened — kept when its
+    /// staging fails, so the engine can wait for it (see `wait_out_execute`).
+    pub opened: Option<String>,
+}
+
+/// Whether the device refused an update open because the component is still in
+/// trial. There is no machine-readable discriminator for this refusal; the
+/// device's message is all there is, so the match lives here, alone, to be
+/// replaced once the device states it.
+fn refused_as_in_trial(message: &str) -> bool {
+    message.contains("trial mode")
+}
 
 /// Open a fresh `/updates` session. On the device's in-trial refusal, roll back
 /// the pending trial and retry — but ONLY after `x-update-state` positively
-/// confirms this component is genuinely mid-trial. `force_rollback` is
+/// confirms this component is genuinely mid-trial. The rollback is
 /// destructive, so an unconfirmed state (phase not `Trial`, the component absent,
 /// or an unreadable probe) must NOT trigger it: the refusal is surfaced with the
 /// observed state instead. A blind rollback against a committed/absent component
 /// fails device-side (`NotInTrial`) and masks the true cause. Returns the new
-/// update_id.
+/// update_id. The rollback itself: see [`roll_back_pending_trial`].
 async fn open_update_or_rollback_pending(
     flash_client: &FlashClient,
     comp: &str,
     name: &str,
     version: &str,
+    run: &mut StagingRun<'_>,
 ) -> Result<String, EngineError> {
     match flash_client.open_update_with(name, version).await {
         Ok(id) => Ok(id),
-        Err(FlashError::Server { ref message, .. }) if message.contains("trial mode") => {
+        Err(FlashError::Server { ref message, .. }) if refused_as_in_trial(message) => {
             // Positive confirmation gates the destructive rollback: read the node's
             // update-state off the wire (connection recovered from the flash client).
             let cfg = flash_client.config();
@@ -59,13 +82,7 @@ async fn open_update_or_rollback_pending(
                         detail = %message,
                         "previous upgrade still in trial — auto-rolling back before new flash"
                     );
-                    flash_client
-                        .force_rollback()
-                        .await
-                        .map_err(|e| EngineError::FlashFailed {
-                            component: comp.to_string(),
-                            message: format!("force_rollback of pending trial: {e}"),
-                        })?;
+                    roll_back_pending_trial(flash_client, comp, run).await?;
                     flash_client
                         .open_update_with(name, version)
                         .await
@@ -96,6 +113,175 @@ async fn open_update_or_rollback_pending(
             component: comp.to_string(),
             message: format!("open_update: {e}"),
         }),
+    }
+}
+
+/// Roll back the confirmed pending trial of `comp`. On `/v1` the component's
+/// `capabilities.x-update.verdict_scope` decides: a member of the node transaction
+/// is rolled back by the node operation — once per run, since it covers every
+/// member (a later member's refusal in the same run is only reopened) — and the
+/// device refuses `x-ota-force-rollback` for it. Scope `update`, a device
+/// that states no scope, and the legacy tree take the component's
+/// `x-ota-force-rollback` as before.
+async fn roll_back_pending_trial(
+    flash_client: &FlashClient,
+    comp: &str,
+    run: &mut StagingRun<'_>,
+) -> Result<(), EngineError> {
+    let cfg = flash_client.config();
+    if cfg.paths.is_v1() {
+        let (url, paths) = (&cfg.connection.base_url, &cfg.paths);
+        let (insecure, ca) = (cfg.insecure, cfg.ca_cert_pem.as_deref());
+        let token = cfg.connection.bearer.as_deref().unwrap_or("");
+        match component_verdict_scope(url, paths, comp, token, insecure, ca).await {
+            Some(VerdictScope::Node) if run.node_trial_rolled_back => {
+                info!(component = %comp, "node trial already rolled back in this run — reopening");
+                return Ok(());
+            }
+            Some(VerdictScope::Node) => {
+                let node_token = run.tokens.token("").await?;
+                info!(component = %comp, "pending trial is a node transaction — node rollback");
+                rollback_node_trials(url, paths, &[comp.to_string()], &node_token, insecure, ca)
+                    .await?;
+                run.node_trial_rolled_back = true;
+                return Ok(());
+            }
+            Some(VerdictScope::Other(scope)) => return Err(unknown_verdict_scope(comp, &scope)),
+            Some(VerdictScope::Update) | None => {}
+        }
+    }
+    flash_client
+        .force_rollback()
+        .await
+        .map_err(|e| EngineError::FlashFailed {
+            component: comp.to_string(),
+            message: format!("force_rollback of pending trial: {e}"),
+        })
+}
+
+/// The error for a verdict scope this engine does not know: it sends no verdict
+/// it cannot place.
+pub(crate) fn unknown_verdict_scope(comp: &str, scope: &str) -> EngineError {
+    EngineError::FlashFailed {
+        component: comp.to_string(),
+        message: format!(
+            "device states x-update.verdict_scope {scope:?}, which this engine does not \
+             know — no verdict sent"
+        ),
+    }
+}
+
+/// `/v1`: the component's `capabilities.x-update.verdict_scope`, read at the
+/// top-level component id (like the update-mode probe). `None` when the device
+/// does not state it or the read fails.
+pub(crate) async fn component_verdict_scope(
+    server_url: &str,
+    paths: &Paths,
+    comp: &str,
+    token: &str,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Option<VerdictScope> {
+    let client = status_client(server_url, paths, token, insecure, ca_cert_pem).ok()?;
+    match client.get_component(comp).await {
+        Ok(c) => c.capabilities?.x_update?.verdict_scope,
+        Err(e) => {
+            debug!(component = %comp, error = %e, "component read failed — no capability scope");
+            None
+        }
+    }
+}
+
+/// `/v1`: the update's own `x-update.verdict_scope`, read off its status now.
+/// `None` when the status does not state it or cannot be read (e.g. the record
+/// is gone).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn update_verdict_scope(
+    server_url: &str,
+    paths: &Paths,
+    comp: &str,
+    gateway_id: Option<&str>,
+    update_id: &str,
+    token: &str,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Option<VerdictScope> {
+    let flash_client = build_flash_client(
+        server_url,
+        paths,
+        comp,
+        gateway_id,
+        token,
+        insecure,
+        ca_cert_pem,
+    )
+    .ok()?;
+    flash_client.attach(update_id).await.ok()?;
+    match flash_client.spec_status().await {
+        Ok(body) => body.verdict_scope().cloned(),
+        Err(e) => {
+            debug!(component = %comp, error = %e, "update status unreadable — no update scope");
+            None
+        }
+    }
+}
+
+/// An update in the middle of its execute: in phase execute, running, not yet
+/// waiting for a verdict. A node verdict is refused (409) while one is.
+fn executing(body: &UpdateStatusBody) -> bool {
+    body.phase == "execute" && !body.is_terminal() && !body.is_awaiting_verdict()
+}
+
+/// `/v1`: wait until `update_id` on `comp` is no longer in the middle of its
+/// execute, polling its status at the flash client's poll interval within its
+/// execute budget — the limits the execute wait itself uses. `Ok(true)` once it
+/// left that state after having been in it; `Ok(false)` when it was not in it
+/// (or its status cannot be read).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn wait_out_execute(
+    server_url: &str,
+    paths: &Paths,
+    comp: &str,
+    gateway_id: Option<&str>,
+    update_id: &str,
+    token: &str,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<bool, EngineError> {
+    let flash_client = build_flash_client(
+        server_url,
+        paths,
+        comp,
+        gateway_id,
+        token,
+        insecure,
+        ca_cert_pem,
+    )?;
+    flash_client
+        .attach(update_id)
+        .await
+        .map_err(|e| EngineError::FlashFailed {
+            component: comp.to_string(),
+            message: format!("attach: {e}"),
+        })?;
+    let timeouts = &flash_client.config().timeouts;
+    let interval = std::time::Duration::from_millis(timeouts.flash_poll_ms);
+    let budget = std::time::Duration::from_millis(timeouts.execute_budget_ms);
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut waited = false;
+    loop {
+        match flash_client.spec_status().await {
+            Ok(body) if executing(&body) => {}
+            _ => return Ok(waited),
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Err(EngineError::Timeout {
+                component: comp.to_string(),
+                operation: format!("update {update_id} still executing after {budget:?}"),
+            });
+        }
+        waited = true;
+        tokio::time::sleep(interval).await;
     }
 }
 
@@ -269,6 +455,8 @@ pub struct EcuFlashResult {
     /// `true` when `execute()` paused at `substate=awaiting-verdict` (banked +
     /// orchestrated) — reset then the verdict follow.
     pub awaiting_verdict: bool,
+    /// `/v1`: the `x-update.verdict_scope` the execute's final status stated.
+    pub verdict_scope: Option<VerdictScope>,
 }
 
 /// Classify a manifest by inspecting its SUIT command sequences.
@@ -310,7 +498,9 @@ fn is_container_image_manifest(manifest: &sumo_onboard::Manifest) -> bool {
 /// Flash one job to staging — ends at AwaitingReboot for firmware updates.
 /// Does NOT reset the ECU (a campaign-level decision). **Precondition:** the
 /// driver has already unlocked the ECU (programming session + security).
-pub async fn flash_ecu_to_staging(
+/// `run.opened` is set to the update this call opens.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn flash_ecu_to_staging(
     job: &FlashJob,
     server_url: &str,
     paths: &Paths,
@@ -318,7 +508,9 @@ pub async fn flash_ecu_to_staging(
     token: &str,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
+    run: &mut StagingRun<'_>,
 ) -> Result<EcuFlashResult, EngineError> {
+    run.opened = None;
     let comp = &job.component_id;
     let gw = job.gateway_id.as_deref();
 
@@ -352,7 +544,8 @@ pub async fn flash_ecu_to_staging(
         build_flash_client(server_url, paths, comp, gw, token, insecure, ca_cert_pem)?;
 
     let update_id =
-        open_update_or_rollback_pending(&flash_client, comp, &pkg_name, &pkg_version).await?;
+        open_update_or_rollback_pending(&flash_client, comp, &pkg_name, &pkg_version, run).await?;
+    run.opened = Some(update_id.clone());
     let e_update_id = update_id.clone();
     info!(component = %comp, update_id = %update_id, "opened /updates session");
 
@@ -650,6 +843,7 @@ async fn stage_lifecycle(
                 active_version: None,
                 previous_version: None,
                 awaiting_verdict,
+                verdict_scope: executed.verdict_scope().cloned(),
             });
         }
         UpdateType::Policy => {
@@ -663,6 +857,7 @@ async fn stage_lifecycle(
         active_version: None,
         previous_version: None,
         awaiting_verdict: false,
+        verdict_scope: None,
     })
 }
 
@@ -1355,6 +1550,46 @@ async fn node_verdict(
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<(), EngineError> {
+    node_verdict_answer(
+        server_url,
+        paths,
+        verdict,
+        expected,
+        token,
+        insecure,
+        ca_cert_pem,
+    )
+    .await?
+    .map_err(EngineError::from)
+}
+
+/// A node verdict the device answered with a non-2xx status.
+pub(crate) struct NodeVerdictRefused {
+    op_id: &'static str,
+    pub status: reqwest::StatusCode,
+    body: String,
+}
+
+impl From<NodeVerdictRefused> for EngineError {
+    fn from(r: NodeVerdictRefused) -> Self {
+        EngineError::FlashFailed {
+            component: "node".to_string(),
+            message: format!("{}: HTTP {}: {}", r.op_id, r.status, r.body),
+        }
+    }
+}
+
+/// [`node_verdict`], with a non-2xx answer returned as such (`Ok(Err(_))`) for a
+/// caller that acts on its status.
+async fn node_verdict_answer(
+    server_url: &str,
+    paths: &Paths,
+    verdict: NodeVerdict,
+    expected: &[String],
+    token: &str,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<Result<(), NodeVerdictRefused>, EngineError> {
     let base = server_url.trim_end_matches('/');
     let url_for = |op_id: &str| {
         format!(
@@ -1409,10 +1644,11 @@ async fn node_verdict(
         };
         let (status, body) = answer;
         if !status.is_success() {
-            return Err(EngineError::FlashFailed {
-                component: "node".to_string(),
-                message: format!("{op_id}: HTTP {status}: {body}"),
-            });
+            return Ok(Err(NodeVerdictRefused {
+                op_id,
+                status,
+                body,
+            }));
         }
         let record: OperationExecution =
             serde_json::from_str(&body).map_err(|e| EngineError::FlashFailed {
@@ -1436,7 +1672,7 @@ async fn node_verdict(
                 } else {
                     info!(op = op_id, "node-level verdict correlated and applied");
                 }
-                return Ok(());
+                return Ok(Ok(()));
             }
             VerdictOutcome::Fail(message) => {
                 return Err(EngineError::FlashFailed {
@@ -1545,6 +1781,27 @@ pub async fn commit_node_trials(
         server_url,
         paths,
         NodeVerdict::Commit,
+        expected,
+        token,
+        insecure,
+        ca_cert_pem,
+    )
+    .await
+}
+
+/// [`rollback_node_trials`], with a non-2xx answer returned as such.
+pub(crate) async fn rollback_node_trials_answer(
+    server_url: &str,
+    paths: &Paths,
+    expected: &[String],
+    token: &str,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<Result<(), NodeVerdictRefused>, EngineError> {
+    node_verdict_answer(
+        server_url,
+        paths,
+        NodeVerdict::Rollback,
         expected,
         token,
         insecure,

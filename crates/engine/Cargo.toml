@@ -12,8 +12,8 @@ sumo-crypto = { git = "https://github.com/tr-sdv-sandbox/sumo-rs.git", tag = "v0
 
 # SOVD REST wire — the engine talks to the device only through this client.
 # No default features: the dialects come from this crate's own features below.
-sovd-client = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.16", default-features = false }
-sovd-core = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.16" }
+sovd-client = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.19", default-features = false }
+sovd-core = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.19" }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "sync"] }
 serde = { version = "1", features = ["derive"] }
@@ -39,7 +39,7 @@ dialect-v1 = ["sovd-client/dialect-v1"]
 [dev-dependencies]
 # Build a signed SUIT disable envelope for the Removal classification test.
 sumo-offboard = { git = "https://github.com/tr-sdv-sandbox/sumo-rs.git", tag = "v0.1.3" }
-sovd-api = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.16" }
+sovd-api = { git = "https://github.com/sdv-playground/SOVDd.git", tag = "v0.1.19" }
 axum = "0.8"
 parking_lot = "0.12"
 # The integration-test node-verdict mocks stamp a display `completed_at` (RFC 3339)
