@@ -309,13 +309,66 @@ struct TestFixture {
     _sovd_handle: tokio::task::JoinHandle<()>,
 }
 
+/// The node verdict operations a `/v1` trial is settled by
+/// (`x-update-commit` / `x-update-rollback`): deliver the verdict to each of
+/// `members` on the served state and answer a completed execution echoing the
+/// nonce. On the legacy tree these routes are never called.
+fn node_verdict_routes(
+    state: &sovd_api::AppState,
+    members: &'static [&'static str],
+) -> axum::Router {
+    use axum::response::IntoResponse;
+    let op = |op_id: &'static str, verdict: sovd_api::state::Verdict, acted_key: &'static str| {
+        let state = state.clone();
+        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let state = state.clone();
+            async move {
+                for member in members {
+                    if let Err(e) = state.deliver_verdict(member, verdict).await {
+                        return e.into_response();
+                    }
+                }
+                let mut result = serde_json::json!({ "skipped": [] });
+                result[acted_key] = serde_json::json!(members);
+                axum::Json(serde_json::json!({
+                    "execution_id": "exec-1",
+                    "operation_id": op_id,
+                    "status": "completed",
+                    "result": result,
+                    "started_at": "2026-01-01T00:00:00Z",
+                    "nonce": body["nonce"],
+                }))
+                .into_response()
+            }
+        })
+    };
+    axum::Router::new()
+        .route(
+            "/v1/operations/x-update-commit/executions",
+            op(
+                "x-update-commit",
+                sovd_api::state::Verdict::Commit,
+                "committed",
+            ),
+        )
+        .route(
+            "/v1/operations/x-update-rollback/executions",
+            op(
+                "x-update-rollback",
+                sovd_api::state::Verdict::Rollback,
+                "rolled_back",
+            ),
+        )
+}
+
 async fn setup(backend: Arc<dyn DiagnosticBackend>) -> TestFixture {
     let sovd_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sovd_port = sovd_listener.local_addr().unwrap().port();
 
     let id = backend.entity_info().id.clone();
     let state = sovd_api::AppState::single(&id, backend);
-    let app = sovd_api::create_router(state);
+    let members: &'static [&'static str] = Box::leak(vec![&*id.leak()].into_boxed_slice());
+    let app = sovd_api::create_router(state.clone()).merge(node_verdict_routes(&state, members));
     let sovd_handle = tokio::spawn(async move {
         axum::serve(sovd_listener, app).await.unwrap();
     });
@@ -340,8 +393,11 @@ async fn setup_multi(backends: HashMap<String, Arc<dyn DiagnosticBackend>>) -> T
     let sovd_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sovd_port = sovd_listener.local_addr().unwrap().port();
 
+    let mut ids: Vec<&'static str> = backends.keys().map(|id| &*id.clone().leak()).collect();
+    ids.sort_unstable();
+    let members: &'static [&'static str] = ids.leak();
     let state = sovd_api::AppState::new(backends);
-    let app = sovd_api::create_router(state);
+    let app = sovd_api::create_router(state.clone()).merge(node_verdict_routes(&state, members));
     let sovd_handle = tokio::spawn(async move {
         axum::serve(sovd_listener, app).await.unwrap();
     });
