@@ -8,14 +8,11 @@ Bridges the [SUIT manifest ecosystem](https://github.com/tr-sdv-sandbox/sumo-rs)
 Fleet Backend → [L1 campaign manifest + L2 image manifests + firmware]
      ↓
 sumo-sovd-orchestrator
-     ↓ for each ECU (manifest-driven ordering):
-     ↓   1. Upload firmware package
-     ↓   2. Verify package integrity
-     ↓   3. Start flash transfer
-     ↓   4. Monitor progress
-     ↓   5. Finalize transfer
-     ↓   6. Reset ECU
-     ↓   7. Wait for activation (poll)
+     ↓ for each campaign step (manifest-driven ordering):
+     ↓   1. Transfer: per ECU register the update, upload, PUT prepare
+     ↓   2. Arm: once every ECU of the step is prepared, PUT execute each
+     ↓   3. Reset ECUs
+     ↓   4. Wait for activation (poll)
      ↓
      ↓ All ECUs in trial → health check → commit all or rollback all
      ↓
@@ -120,7 +117,7 @@ members of a commit or rollback; one with scope `update` takes its own
 status, else off the component's `capabilities.x-update.verdict_scope`; a
 device that states neither keeps the older rule (`force_ecu_reset` picks the
 node verdict). This holds for the commit and rollback after the restart, for the
-rollback of already staged updates when a later staging fails (a node rollback
+rollback of already executed updates when a later execute fails (a node rollback
 refused 409 while the failing update is still executing is sent again once it
 waits for a verdict), and for the recovery of a trial left pending (one node
 rollback per staging run instead of `x-ota-force-rollback`). Every `/v1` execute
@@ -128,6 +125,15 @@ is orchestrated, so an application or removal update can wait for a verdict
 too: it is reported `Activated` (in trial) until `commit_all` / `rollback_all`
 settle it. A scope the engine does not know fails the verdict before anything is
 sent. The legacy tree is unchanged.
+
+Within a step the engine follows the device protocol's orchestrator sequence
+(SOVDd's `docs/x-update.md`): it registers, uploads and prepares every update
+of the step, and only then executes each, in plan order. The device refuses to
+register or upload an update on a node that owes an activation reboot, so no
+registration may follow an execute that arms one. A failure before the first
+execute arms nothing: every update the step registered is aborted (`DELETE`),
+none rolled back. A failed execute rolls back the executed updates and aborts
+the rest.
 
 Each crate has the Cargo features `dialect-legacy` and `dialect-v1` (both
 default), forwarded to `sovd-client`. A build with one of them leaves the other

@@ -456,7 +456,7 @@ async fn test_multi_ecu_flash_and_commit() {
 }
 
 #[tokio::test]
-async fn test_flash_failure_triggers_rollback() {
+async fn test_transfer_failure_aborts_without_rollback() {
     let backend1 = Arc::new(TestBackend::new("ecu1"));
     let backend2 = Arc::new(TestBackend::new("ecu2"));
     *backend2.fail_flash.write() = Some("simulated flash failure".into());
@@ -491,7 +491,9 @@ async fn test_flash_failure_triggers_rollback() {
         .await;
 
     assert!(err.is_err(), "flash_all should fail when ecu2 fails");
-    assert_eq!(*backend1.flash_state.read(), FlashState::RolledBack);
+    // ecu2's registration failed before any execute: ecu1 was prepared, never
+    // executed (finalized), and is aborted — nothing to roll back.
+    assert_eq!(*backend1.flash_state.read(), FlashState::AwaitingActivation);
 }
 
 #[tokio::test]
