@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use sovd_client::{Dialect, Paths, SovdClient, VerdictScope};
+use sovd_client::{Dialect, Paths, SovdClient};
 use tracing::{error, info, warn};
 
 use crate::ecu;
@@ -204,9 +204,8 @@ impl FlashEngine {
             })
             .collect();
 
-        // Each executed update awaiting a verdict, with the verdict scope its
-        // execute status stated.
-        let mut staged: Vec<(String, Option<VerdictScope>)> = Vec::new();
+        // Each executed update awaiting a verdict.
+        let mut staged: Vec<String> = Vec::new();
         let mut run = ecu::StagingRun {
             tokens: &*self.token,
             node_trial_rolled_back: false,
@@ -321,7 +320,7 @@ impl FlashEngine {
             statuses[i].active_version = result.active_version;
             statuses[i].previous_version = result.previous_version;
             if awaits_settle {
-                staged.push((comp.clone(), result.verdict_scope));
+                staged.push(comp.clone());
             }
             info!(
                 component = %comp,
@@ -823,17 +822,17 @@ impl FlashEngine {
 
     /// Commit all activated firmware components — makes the trial permanent.
     ///
-    /// On the node-reboot path (`force_ecu_reset`), the per-component `/updates`
-    /// sessions were destroyed by the reboot, and the orchestrator must never
-    /// commit a single component anyway — the update *session* is the commit
-    /// unit. So ONE node-level verdict commits every in-trial component at once
-    /// (resolved from NV by the device). The per-component path stays for local
-    /// resets, where the paused execute task is still alive to release.
+    /// On the legacy tree's node-reboot path (`force_ecu_reset`), the
+    /// per-component `/updates` sessions were destroyed by the reboot, and the
+    /// orchestrator must never commit a single component anyway — the update
+    /// *session* is the commit unit. So ONE node-level verdict commits every
+    /// in-trial component at once (resolved from NV by the device). The
+    /// per-component path stays for local resets, where the paused execute task
+    /// is still alive to release.
     ///
-    /// On `/v1` the device decides instead, per update (see
-    /// [`split_by_scope`](Self::split_by_scope)): the members of the node
-    /// transaction take ONE node commit, the others their own commit; any
-    /// activated update awaiting a verdict is settled, whatever its kind.
+    /// On `/v1` commit is a node operation, never a component's: ONE node commit
+    /// settles every activated update awaiting a verdict, whatever its kind (see
+    /// [`split_for_verdict`](Self::split_for_verdict)).
     pub async fn commit_all(&self, ecus: &mut [EcuStatus]) -> Result<(), EngineError> {
         let to_commit = self.awaiting_verdict(ecus);
 
@@ -841,7 +840,7 @@ impl FlashEngine {
             return Ok(());
         }
 
-        let (node, own) = self.split_by_scope(to_commit).await?;
+        let (node, own) = self.split_for_verdict(to_commit);
         if !node.is_empty() {
             info!(ecus = node.len(), "committing (node-level verdict)");
             let expected: Vec<String> = node.iter().map(|(c, _, _)| c.clone()).collect();
@@ -871,10 +870,10 @@ impl FlashEngine {
 
     /// Rollback all activated firmware components — reverts to the prior bank.
     ///
-    /// Same node-reboot vs local-reset split as [`commit_all`]: on
-    /// `force_ecu_reset` a single node-level verdict rolls back the whole
+    /// Same node-reboot vs local-reset split as [`commit_all`] on the legacy
+    /// tree: on `force_ecu_reset` a single node-level verdict rolls back the whole
     /// in-trial set; otherwise the per-component path releases each live task.
-    /// On `/v1` the device's scopes decide, as in [`commit_all`].
+    /// On `/v1` ONE node rollback, as in [`commit_all`].
     pub async fn rollback_all(&self, ecus: &mut [EcuStatus]) -> Result<(), EngineError> {
         let to_rollback = self.awaiting_verdict(ecus);
 
@@ -882,7 +881,7 @@ impl FlashEngine {
             return Ok(());
         }
 
-        let (node, own) = self.split_by_scope(to_rollback).await?;
+        let (node, own) = self.split_for_verdict(to_rollback);
         if !node.is_empty() {
             warn!(ecus = node.len(), "rolling back (node-level verdict)");
             let expected: Vec<String> = node.iter().map(|(c, _, _)| c.clone()).collect();
@@ -1117,15 +1116,13 @@ impl FlashEngine {
 
     /// Roll back the executed (armed) components after a later execute failed.
     ///
-    /// On `/v1` by the scope each update's execute stated (else its component's):
-    /// the members of the node transaction by ONE node rollback (the device covers
-    /// members staged but not yet restarted), the others by their own rollback, as
-    /// do updates whose scope the device does not state. `failed` is the update
-    /// whose execute failed: a node rollback refused (409) while it is still
+    /// On `/v1` by ONE node rollback (the device covers members staged but not yet
+    /// restarted); on the legacy tree each by its own rollback. `failed` is the
+    /// update whose execute failed: a node rollback refused (409) while it is still
     /// executing is sent again once it has left its execute.
     async fn rollback_staged(
         &self,
-        staged: &[(String, Option<VerdictScope>)],
+        staged: &[String],
         statuses: &mut [EcuStatus],
         failed: Option<(&str, Option<&str>, String)>,
     ) {
@@ -1133,40 +1130,20 @@ impl FlashEngine {
             return;
         }
         warn!(count = staged.len(), "rolling back staged ECUs");
-        let mut own: Vec<&String> = Vec::new();
-        let mut node: Vec<String> = Vec::new();
-        for (rc, stated) in staged {
-            if !self.is_v1() {
-                own.push(rc);
-                continue;
-            }
-            let scope = match stated {
-                Some(scope) => Some(scope.clone()),
-                None => self.component_scope(rc).await,
-            };
-            match scope {
-                Some(VerdictScope::Node) => node.push(rc.clone()),
-                Some(VerdictScope::Update) | None => own.push(rc),
-                Some(VerdictScope::Other(scope)) => {
-                    let e = ecu::unknown_verdict_scope(rc, &scope);
-                    error!(error = %e, "staged updates not rolled back");
-                    return;
-                }
-            }
-        }
-        if !node.is_empty() {
-            match self.rollback_node_after_execute(&node, failed).await {
+        if self.is_v1() {
+            match self.rollback_node_after_execute(staged, failed).await {
                 Ok(()) => {
-                    for rc in &node {
+                    for rc in staged {
                         if let Some(s) = statuses.iter_mut().find(|s| &s.component_id == rc) {
                             s.state = EcuState::RolledBack;
                         }
                     }
                 }
-                Err(re) => warn!(components = ?node, error = %re, "node rollback failed"),
+                Err(re) => warn!(components = ?staged, error = %re, "node rollback failed"),
             }
+            return;
         }
-        for rc in own {
+        for rc in staged {
             let (gw, update_id) = statuses
                 .iter()
                 .find(|s| &s.component_id == rc)
@@ -1253,82 +1230,15 @@ impl FlashEngine {
     }
 
     /// Split updates into those the node operation settles and those settled by
-    /// their own verdict. On the legacy tree by `force_ecu_reset` (all one way).
-    /// On `/v1` the device decides per update: its status's
-    /// `x-update.verdict_scope`, else its component's
-    /// `capabilities.x-update.verdict_scope`, else (a device stating neither)
-    /// `force_ecu_reset`. A scope this engine does not know fails the split before
-    /// any verdict is sent.
-    async fn split_by_scope(
-        &self,
-        updates: Vec<Verdictable>,
-    ) -> Result<(Vec<Verdictable>, Vec<Verdictable>), EngineError> {
-        if !self.is_v1() {
-            return Ok(if self.force_ecu_reset {
-                (updates, Vec::new())
-            } else {
-                (Vec::new(), updates)
-            });
+    /// their own verdict. On `/v1` all go to the node: commit and rollback are node
+    /// operations, one verdict per step. On the legacy tree by `force_ecu_reset`
+    /// (all one way).
+    fn split_for_verdict(&self, updates: Vec<Verdictable>) -> (Vec<Verdictable>, Vec<Verdictable>) {
+        if self.is_v1() || self.force_ecu_reset {
+            (updates, Vec::new())
+        } else {
+            (Vec::new(), updates)
         }
-        let (mut node, mut own) = (Vec::new(), Vec::new());
-        for (comp, gw, update_id) in updates {
-            let scope = match self.update_scope(&comp, gw.as_deref(), &update_id).await? {
-                Some(scope) => Some(scope),
-                None => self.component_scope(&comp).await,
-            };
-            let to_node = match scope {
-                Some(VerdictScope::Node) => true,
-                Some(VerdictScope::Update) => false,
-                None => self.force_ecu_reset,
-                Some(VerdictScope::Other(scope)) => {
-                    return Err(ecu::unknown_verdict_scope(&comp, &scope))
-                }
-            };
-            if to_node {
-                node.push((comp, gw, update_id));
-            } else {
-                own.push((comp, gw, update_id));
-            }
-        }
-        Ok((node, own))
-    }
-
-    /// `/v1`: the update's own `x-update.verdict_scope`, read off its status.
-    async fn update_scope(
-        &self,
-        comp: &str,
-        gw: Option<&str>,
-        update_id: &str,
-    ) -> Result<Option<VerdictScope>, EngineError> {
-        let token = self.token.token(comp).await?;
-        let paths = self.paths().await?;
-        Ok(ecu::update_verdict_scope(
-            &self.server_url(),
-            &paths,
-            comp,
-            gw,
-            update_id,
-            &token,
-            self.insecure,
-            self.ca_cert_pem.as_deref(),
-        )
-        .await)
-    }
-
-    /// `/v1`: the component's `capabilities.x-update.verdict_scope`. `None` when
-    /// unstated or unreadable.
-    async fn component_scope(&self, comp: &str) -> Option<VerdictScope> {
-        let token = self.token.token(comp).await.ok()?;
-        let paths = self.paths().await.ok()?;
-        ecu::component_verdict_scope(
-            &self.server_url(),
-            &paths,
-            comp,
-            &token,
-            self.insecure,
-            self.ca_cert_pem.as_deref(),
-        )
-        .await
     }
 
     /// Whether the engine speaks `/v1` — from the dialect, without discovery.
