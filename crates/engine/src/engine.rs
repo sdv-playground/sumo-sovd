@@ -171,9 +171,20 @@ impl FlashEngine {
         Ok(())
     }
 
-    /// Stage every job to AwaitingReboot. Does NOT reset. On failure, rolls
-    /// back already-staged components (pure SOVD). **Precondition:** the driver
-    /// has unlocked each component (UDS) before this call.
+    /// Stage every job to AwaitingReboot. Does NOT reset. **Precondition:** the
+    /// driver has unlocked each component (UDS) before this call.
+    ///
+    /// Two phases, in plan order (the device protocol's orchestrator sequence):
+    /// 1. transfer — register, upload and prepare EVERY job;
+    /// 2. arm — only once all are prepared, execute each.
+    ///
+    /// The device refuses to register or upload an update on a node that owes an
+    /// activation reboot (an armed `requires_ecu_reset` component); it does not
+    /// gate prepare or execute. Transferring everything before arming anything
+    /// keeps every registration ahead of the first arm, whatever the components'
+    /// reset kinds. A transfer failure arms nothing: every update the step
+    /// registered is aborted, nothing is rolled back. An execute failure rolls
+    /// back the executed ones (pure SOVD) and aborts the rest.
     pub async fn stage_all(&self, plan: &FlashPlan) -> Result<Vec<EcuStatus>, EngineError> {
         let total = plan.jobs.len();
         info!(ecus = total, "starting flash — stage phase");
@@ -193,32 +204,29 @@ impl FlashEngine {
             })
             .collect();
 
-        // Each staged update with the verdict scope its execute status stated.
+        // Each executed update awaiting a verdict, with the verdict scope its
+        // execute status stated.
         let mut staged: Vec<(String, Option<VerdictScope>)> = Vec::new();
         let mut run = ecu::StagingRun {
             tokens: &*self.token,
             node_trial_rolled_back: false,
-            opened: None,
         };
-
-        // Stage in an order that never trips the device's owed-reboot gate: a
-        // component whose staging ARMS a node-level activation reboot
-        // (`reset_kind = requires_ecu_reset`, banked → `execute` pauses at
-        // awaiting-verdict, leaving the bank owed) is staged LAST. The device
-        // refuses a new `/updates` open once a node bank is armed ("node owes an
-        // activation reboot … reboot or roll back before starting a new flash"),
-        // so every non-arming component must open first. `statuses` stays in plan
-        // order — only the staging sequence is reordered.
-        let order = self.stage_order(&plan.jobs).await;
         let paths = self.paths().await?;
 
-        for (progress, &i) in order.iter().enumerate() {
-            let job = &plan.jobs[i];
+        // Phase 1 — transfer: register, upload and prepare every job.
+        let mut prepared: Vec<ecu::PreparedUpdate> = Vec::new();
+        for (i, job) in plan.jobs.iter().enumerate() {
             let comp = &job.component_id;
-            info!(component = %comp, progress = format!("{}/{}", progress + 1, total), "staging ECU");
+            info!(component = %comp, progress = format!("{}/{}", i + 1, total), "staging ECU");
             statuses[i].state = EcuState::Flashing;
 
-            let token = self.token.token(comp).await?;
+            let token = match self.token.token(comp).await {
+                Ok(token) => token,
+                Err(e) => {
+                    self.abort_prepared(&plan.jobs, &prepared).await;
+                    return Err(e);
+                }
+            };
             match ecu::flash_ecu_to_staging(
                 job,
                 &self.server_url(),
@@ -231,58 +239,96 @@ impl FlashEngine {
             )
             .await
             {
-                Ok(result) => {
-                    statuses[i].update_type = result.update_type;
-                    statuses[i].update_id = Some(result.update_id.clone());
-                    // On `/v1` every execute is orchestrated: an application or
-                    // removal update can wait for a verdict too. It runs already
-                    // (nothing to restart), so it is in trial until `commit_all` /
-                    // `rollback_all` settle it — never reported committed before.
-                    let awaits_settle = result.awaiting_verdict
-                        && (result.update_type == UpdateType::Firmware || paths.is_v1());
-                    // Banked components paused at awaiting-verdict enter the
-                    // Staged → reset → commit pipeline; everything else (auto-
-                    // completed singleshot, application, policy, removal) is done.
-                    statuses[i].state = match (result.update_type, result.awaiting_verdict) {
-                        (UpdateType::Firmware, true) => EcuState::Staged,
-                        (_, true) if awaits_settle => EcuState::Activated,
-                        (UpdateType::Firmware, false) => EcuState::Committed,
-                        // Disable/removal is singleshot-irreversible: it auto-
-                        // commits like singleshot firmware (never orchestrates, so
-                        // awaiting_verdict is always false), then reset_all reboots
-                        // it if it declares a reset_kind.
-                        (UpdateType::Removal, _) => EcuState::Committed,
-                        (UpdateType::Application, _) | (UpdateType::Policy, _) => {
-                            EcuState::Committed
-                        }
-                    };
-                    statuses[i].active_version = result.active_version;
-                    statuses[i].previous_version = result.previous_version;
-                    if awaits_settle {
-                        staged.push((comp.clone(), result.verdict_scope));
-                    }
-                    info!(
-                        component = %comp,
-                        update_type = ?result.update_type,
-                        awaiting_verdict = result.awaiting_verdict,
-                        "ECU staged"
-                    );
-                }
+                Ok(update) => prepared.push(update),
                 Err(e) => {
                     statuses[i].state = EcuState::Failed;
                     statuses[i].error = Some(format!("{e}"));
                     error!(component = %comp, error = %e, "ECU staging failed");
-                    let failed = run
-                        .opened
-                        .take()
-                        .map(|update_id| (comp.as_str(), job.gateway_id.as_deref(), update_id));
-                    self.rollback_staged(&staged, &mut statuses, failed).await;
+                    // Nothing is armed yet: abort what the step registered.
+                    self.abort_prepared(&plan.jobs, &prepared).await;
                     return Err(EngineError::FlashFailed {
                         component: comp.clone(),
                         message: format!("{e}"),
                     });
                 }
             }
+        }
+
+        // Phase 2 — arm: execute each prepared update.
+        let names: Vec<&str> = plan.jobs.iter().map(|j| j.component_id.as_str()).collect();
+        info!(components = ?names, "transfer phase complete — every update prepared, arming");
+        for (i, (job, update)) in plan.jobs.iter().zip(&prepared).enumerate() {
+            let comp = &job.component_id;
+            let executed = match self.token.token(comp).await {
+                Ok(token) => ecu::execute_prepared(
+                    job,
+                    update,
+                    &self.server_url(),
+                    &paths,
+                    &token,
+                    self.insecure,
+                    self.ca_cert_pem.as_deref(),
+                )
+                .await
+                .map_err(|e| {
+                    statuses[i].state = EcuState::Failed;
+                    statuses[i].error = Some(format!("{e}"));
+                    error!(component = %comp, error = %e, "ECU staging failed");
+                    EngineError::FlashFailed {
+                        component: comp.clone(),
+                        message: format!("{e}"),
+                    }
+                }),
+                Err(e) => Err(e),
+            };
+            let result = match executed {
+                Ok(result) => result,
+                Err(e) => {
+                    // This update and the ones after it are not armed: abort
+                    // them; roll back the executed ones.
+                    self.abort_prepared(&plan.jobs[i..], &prepared[i..]).await;
+                    let failed = Some((
+                        comp.as_str(),
+                        job.gateway_id.as_deref(),
+                        update.update_id.clone(),
+                    ));
+                    self.rollback_staged(&staged, &mut statuses, failed).await;
+                    return Err(e);
+                }
+            };
+            statuses[i].update_type = result.update_type;
+            statuses[i].update_id = Some(result.update_id.clone());
+            // On `/v1` every execute is orchestrated: an application or
+            // removal update can wait for a verdict too. It runs already
+            // (nothing to restart), so it is in trial until `commit_all` /
+            // `rollback_all` settle it — never reported committed before.
+            let awaits_settle = result.awaiting_verdict
+                && (result.update_type == UpdateType::Firmware || paths.is_v1());
+            // Banked components paused at awaiting-verdict enter the
+            // Staged → reset → commit pipeline; everything else (auto-
+            // completed singleshot, application, policy, removal) is done.
+            statuses[i].state = match (result.update_type, result.awaiting_verdict) {
+                (UpdateType::Firmware, true) => EcuState::Staged,
+                (_, true) if awaits_settle => EcuState::Activated,
+                (UpdateType::Firmware, false) => EcuState::Committed,
+                // Disable/removal is singleshot-irreversible: it auto-
+                // commits like singleshot firmware (never orchestrates, so
+                // awaiting_verdict is always false), then reset_all reboots
+                // it if it declares a reset_kind.
+                (UpdateType::Removal, _) => EcuState::Committed,
+                (UpdateType::Application, _) | (UpdateType::Policy, _) => EcuState::Committed,
+            };
+            statuses[i].active_version = result.active_version;
+            statuses[i].previous_version = result.previous_version;
+            if awaits_settle {
+                staged.push((comp.clone(), result.verdict_scope));
+            }
+            info!(
+                component = %comp,
+                update_type = ?result.update_type,
+                awaiting_verdict = result.awaiting_verdict,
+                "ECU staged"
+            );
         }
 
         let fw_count = staged.len();
@@ -1039,13 +1085,43 @@ impl FlashEngine {
         })
     }
 
-    /// Roll back already-staged components after a mid-stage failure.
+    /// Abort the prepared (never executed) updates of `jobs` — `prepared[k]`
+    /// belongs to `jobs[k]`. Best effort, each failure warned.
+    async fn abort_prepared(&self, jobs: &[FlashJob], prepared: &[ecu::PreparedUpdate]) {
+        let Ok(paths) = self.paths().await else {
+            return;
+        };
+        for (job, update) in jobs.iter().zip(prepared) {
+            let comp = &job.component_id;
+            let token = match self.token.token(comp).await {
+                Ok(token) => token,
+                Err(e) => {
+                    warn!(component = %comp, error = %e, "abort skipped — no token");
+                    continue;
+                }
+            };
+            info!(component = %comp, update_id = %update.update_id, "aborting unarmed update");
+            ecu::abort_or_warn(
+                &self.server_url(),
+                &paths,
+                comp,
+                job.gateway_id.as_deref(),
+                &update.update_id,
+                &token,
+                self.insecure,
+                self.ca_cert_pem.as_deref(),
+            )
+            .await;
+        }
+    }
+
+    /// Roll back the executed (armed) components after a later execute failed.
     ///
     /// On `/v1` by the scope each update's execute stated (else its component's):
     /// the members of the node transaction by ONE node rollback (the device covers
     /// members staged but not yet restarted), the others by their own rollback, as
-    /// do updates whose scope the device does not state. `failed` is the update the
-    /// failing staging opened: a node rollback refused (409) while it is still
+    /// do updates whose scope the device does not state. `failed` is the update
+    /// whose execute failed: a node rollback refused (409) while it is still
     /// executing is sent again once it has left its execute.
     async fn rollback_staged(
         &self,
@@ -1111,8 +1187,8 @@ impl FlashEngine {
         }
     }
 
-    /// `/v1`: the node rollback of `expected` after a staging failure. A 409 while
-    /// `failed` (the update the failing staging opened) is still in the middle of
+    /// `/v1`: the node rollback of `expected` after an execute failure. A 409 while
+    /// `failed` (the update whose execute failed) is still in the middle of
     /// its execute is the device's "retry once it waits for a verdict": wait for it
     /// to leave its execute, then send the rollback once more. Any other refusal is
     /// the error.
@@ -1263,43 +1339,6 @@ impl FlashEngine {
             #[allow(unreachable_patterns)]
             _ => false,
         }
-    }
-
-    /// Staging order for a step's jobs: any component whose staging ARMS a
-    /// node-level activation reboot — one declaring `reset_kind =
-    /// requires_ecu_reset` (banked, so `execute` pauses at awaiting-verdict and
-    /// leaves the node bank owed) — is staged LAST; every other component keeps
-    /// its plan order (stable sort). The device's owed-reboot gate refuses a new
-    /// `/updates` open once a node bank is armed, so a step mixing an arming
-    /// component (host) with non-arming ones (vm1/vm2, local reset) must open all
-    /// the non-arming ones first.
-    ///
-    /// The ordering key is the declared reset_kind read PRE-stage off the stable
-    /// `x-ota-update-mode` capability (via [`component_reset_kind`]) — the only
-    /// pre-stage source, since `fetch_reset_kind` needs a live `/updates` session
-    /// staging hasn't opened yet. Unreadable ⇒ treated as non-arming (kept early:
-    /// the pre-fix behaviour, never worse). A single-job plan skips the probe
-    /// entirely, byte-identical to before this ordering existed.
-    ///
-    /// Residual: the gate fires per NODE, so two arming components on one node
-    /// would still collide (the first arms; the second's open is refused). That
-    /// configuration isn't produced today (one host per node) and is out of scope.
-    async fn stage_order(&self, jobs: &[FlashJob]) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..jobs.len()).collect();
-        if jobs.len() <= 1 {
-            return order;
-        }
-        let mut arms = vec![false; jobs.len()];
-        for (i, job) in jobs.iter().enumerate() {
-            arms[i] = matches!(
-                self.component_reset_kind(&job.component_id).await,
-                Some(sovd_core::ResetKind::RequiresEcuReset)
-            );
-        }
-        // Stable partition: non-arming (false) first, node-arming (true) LAST —
-        // arm the device's owed-reboot gate only after every other open is in.
-        order.sort_by_key(|&i| arms[i]);
-        order
     }
 
     /// Read a component's `reset_kind` from the stable `x-ota-update-mode`

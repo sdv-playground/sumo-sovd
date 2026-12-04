@@ -589,7 +589,7 @@ async fn engine_multi_ecu_flash_and_commit() {
 }
 
 #[tokio::test]
-async fn engine_stage_failure_triggers_rollback() {
+async fn engine_transfer_failure_aborts_without_rollback() {
     let b1 = Arc::new(TestBackend::new("ecu1"));
     let b2 = Arc::new(TestBackend::new("ecu2"));
     *b2.fail_flash.write() = Some("simulated flash failure".into());
@@ -603,34 +603,21 @@ async fn engine_stage_failure_triggers_rollback() {
         .stage_all(&plan(&[("ecu1", &[0x01]), ("ecu2", &[0x02])]))
         .await;
     assert!(err.is_err(), "stage_all should fail when ecu2 fails");
-    // ecu1 staged first, then the engine rolled it back when ecu2 failed.
-    assert_eq!(*b1.flash_state.read(), FlashState::RolledBack);
+    // ecu2's registration failed in the transfer phase: ecu1 was prepared, never
+    // executed (finalized), and is aborted — nothing to roll back.
+    assert_eq!(*b1.flash_state.read(), FlashState::AwaitingActivation);
 }
 
+/// Serve the real sovd-api for `backends` behind the device's per-NODE owed-reboot
+/// gate: once a component of `arming` (`requires_ecu_reset`, banked) has
+/// executed, every further `/updates` registration and upload is refused 409 —
+/// prepare and execute are not gated. Returns the URL, whether the gate armed,
+/// and the registrations in order.
 #[cfg(feature = "dialect-legacy")]
-#[tokio::test]
-async fn stage_all_stages_node_reboot_component_last_to_clear_owed_reboot_gate() {
-    // Field bug (autoloader, 2026-08-21): one step carried host
-    // (requires_ecu_reset, banked) + vm1 (local, banked). Staged in plan order,
-    // host went FIRST; its execute armed the device's owed-reboot gate, and vm1's
-    // open_update was then refused 409 precondition-not-fulfilled — the engine
-    // rolled the whole step back. The fix stages the node-arming component LAST,
-    // so every non-arming open lands before the node bank is armed.
-    //
-    // The plan lists host FIRST on purpose: the OLD (unordered) staging trips the
-    // gate here; the fix must reorder to [vm1, host].
-    let host = Arc::new(TestBackend::new("host"));
-    host.set_update_mode(true, "requires_ecu_reset");
-    let vm1 = Arc::new(TestBackend::new("vm1"));
-    vm1.set_update_mode(true, "local");
-    let mut backends: HashMap<String, Arc<dyn DiagnosticBackend>> = HashMap::new();
-    backends.insert("host".into(), host);
-    backends.insert("vm1".into(), vm1);
-
-    // Mirror the device's per-NODE owed-reboot gate as a router layer over the
-    // real sovd-api: once the reboot-owing component (host) has executed, refuse
-    // any further `/updates` open with 409. Record the open order to prove the
-    // reorder, not merely that nothing failed.
+async fn serve_owed_reboot_gate(
+    backends: HashMap<String, Arc<dyn DiagnosticBackend>>,
+    arming: &'static [&'static str],
+) -> (String, Arc<AtomicBool>, Arc<RwLock<Vec<String>>>) {
     use axum::response::IntoResponse;
     let armed = Arc::new(AtomicBool::new(false));
     let opens = Arc::new(RwLock::new(Vec::<String>::new()));
@@ -645,16 +632,17 @@ async fn stage_all_stages_node_reboot_component_last_to_clear_owed_reboot_gate()
                     let method = req.method().clone();
                     let path = req.uri().path().to_string();
                     let is_open = method == axum::http::Method::POST && path.ends_with("/updates");
+                    let is_upload = path.contains("/bulk-data/");
+                    if (is_open || is_upload) && armed.load(Ordering::SeqCst) {
+                        // The device gate: no new flash while a reboot is owed.
+                        return (
+                            axum::http::StatusCode::CONFLICT,
+                            "node owes an activation reboot for [\"host\"] — reboot or \
+                             roll back before starting a new flash",
+                        )
+                            .into_response();
+                    }
                     if is_open {
-                        if armed.load(Ordering::SeqCst) {
-                            // The device gate: no new flash while a reboot is owed.
-                            return (
-                                axum::http::StatusCode::CONFLICT,
-                                "node owes an activation reboot for [\"host\"] — reboot or \
-                                 roll back before starting a new flash",
-                            )
-                                .into_response();
-                        }
                         if let Some(id) = path
                             .strip_prefix("/vehicle/v1/components/")
                             .and_then(|s| s.strip_suffix("/updates"))
@@ -663,10 +651,11 @@ async fn stage_all_stages_node_reboot_component_last_to_clear_owed_reboot_gate()
                         }
                     }
                     let resp = next.run(req).await;
-                    // host's execute (requires_ecu_reset, banked) arms the node.
-                    if path.starts_with("/vehicle/v1/components/host/updates/")
-                        && path.ends_with("/execute")
-                    {
+                    // An arming component's execute arms the node.
+                    let arms = arming
+                        .iter()
+                        .any(|c| path.starts_with(&format!("/vehicle/v1/components/{c}/updates/")));
+                    if arms && path.ends_with("/execute") {
                         armed.store(true, Ordering::SeqCst);
                     }
                     resp
@@ -676,27 +665,72 @@ async fn stage_all_stages_node_reboot_component_last_to_clear_owed_reboot_gate()
     );
     let _h = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    let url = format!("http://127.0.0.1:{port}");
-    let eng = engine(&url);
+    (format!("http://127.0.0.1:{port}"), armed, opens)
+}
 
-    // Plan lists host first; the fix must stage it last.
-    let statuses = eng
+#[cfg(feature = "dialect-legacy")]
+#[tokio::test]
+async fn stage_all_transfers_every_component_before_the_owed_reboot_gate_arms() {
+    // Field bug (autoloader, 2026-08-21): one step carried host
+    // (requires_ecu_reset, banked) + vm1 (local, banked). Staged one at a time in
+    // plan order, host went FIRST; its execute armed the device's owed-reboot
+    // gate, and vm1's open_update was then refused 409 — the engine rolled the
+    // whole step back. A step now registers, uploads and prepares every component
+    // before it executes any, so plan order holds and the gate never sees an open
+    // after the arm.
+    let host = Arc::new(TestBackend::new("host"));
+    host.set_update_mode(true, "requires_ecu_reset");
+    let vm1 = Arc::new(TestBackend::new("vm1"));
+    vm1.set_update_mode(true, "local");
+    let mut backends: HashMap<String, Arc<dyn DiagnosticBackend>> = HashMap::new();
+    backends.insert("host".into(), host);
+    backends.insert("vm1".into(), vm1);
+    let (url, armed, opens) = serve_owed_reboot_gate(backends, &["host"]).await;
+
+    let statuses = engine(&url)
         .stage_all(&plan(&[("host", &[0x01]), ("vm1", &[0x02])]))
         .await
-        .expect("staging the arming component last clears the owed-reboot gate");
+        .expect("every registration lands before the node is armed");
 
-    // Both banked components reach Staged (awaiting-verdict) — none Failed.
     assert!(
         statuses.iter().all(|e| e.state == EcuState::Staged),
         "every component staged to awaiting-verdict, got {statuses:?}"
     );
-    // The gate armed (host executed) and vm1 opened BEFORE host — the reorder.
     assert!(armed.load(Ordering::SeqCst), "host must have executed");
     assert_eq!(
         *opens.read(),
-        vec!["vm1".to_string(), "host".to_string()],
-        "the local-reset component must open before the node-arming one"
+        vec!["host".to_string(), "vm1".to_string()],
+        "registrations in plan order"
     );
+}
+
+#[cfg(feature = "dialect-legacy")]
+#[tokio::test]
+async fn stage_all_stages_two_node_reboot_components_of_one_node() {
+    // Two `requires_ecu_reset` components in one step: with one-at-a-time
+    // staging the first's execute armed the node and the second's registration
+    // was refused, whatever the order. Transferring both before arming either
+    // passes the gate.
+    let host = Arc::new(TestBackend::new("host"));
+    host.set_update_mode(true, "requires_ecu_reset");
+    let rt = Arc::new(TestBackend::new("rt"));
+    rt.set_update_mode(true, "requires_ecu_reset");
+    let mut backends: HashMap<String, Arc<dyn DiagnosticBackend>> = HashMap::new();
+    backends.insert("host".into(), host);
+    backends.insert("rt".into(), rt);
+    let (url, armed, opens) = serve_owed_reboot_gate(backends, &["host", "rt"]).await;
+
+    let statuses = engine(&url)
+        .stage_all(&plan(&[("host", &[0x01]), ("rt", &[0x02])]))
+        .await
+        .expect("both node-reboot components staged");
+
+    assert!(
+        statuses.iter().all(|e| e.state == EcuState::Staged),
+        "{statuses:?}"
+    );
+    assert!(armed.load(Ordering::SeqCst));
+    assert_eq!(*opens.read(), vec!["host".to_string(), "rt".to_string()]);
 }
 
 /// Serve the real sovd-api with a middleware that reproduces the trial-recovery
@@ -2353,7 +2387,7 @@ async fn commit_trials_does_not_clear_owed_reboot_gate_reflash_refused_cleanly()
     // makes the trial PERMANENT, but — mirroring the real device — does NOT clear
     // the node's owed-activation-reboot gate: that gate arms at `execute`
     // (staging-time; see
-    // `stage_all_stages_node_reboot_component_last_to_clear_owed_reboot_gate`) and
+    // `serve_owed_reboot_gate`) and
     // only an actual reboot clears it. This test never calls `reset_all` — no
     // reboot happens anywhere in it — so campaign 2's IMMEDIATE re-flash of the
     // same node must still find the gate armed and be refused 409. The engine must
@@ -2391,7 +2425,7 @@ async fn commit_trials_does_not_clear_owed_reboot_gate_reflash_refused_cleanly()
     );
 
     // The device's owed-reboot gate — same middleware pattern (and exact 409 wire
-    // text) as `stage_all_stages_node_reboot_component_last_to_clear_owed_reboot_gate`:
+    // text) as `serve_owed_reboot_gate`:
     // armed once host's `execute` lands; while armed, any new `/updates` open is
     // refused. Also counts any rollback-shaped request (force-rollback, or the
     // per-component spec rollback) — must stay at 0 through campaign 2.
@@ -2937,6 +2971,185 @@ async fn legacy_abort_deletes_the_update_on_the_legacy_tree() {
     the_abort(&log, "/vehicle/v1/components/vm1");
 }
 
+// --- one step's sequence: transfer every job, then arm ---------------------
+
+/// The dialects this build speaks.
+fn dialects() -> Vec<Dialect> {
+    vec![
+        #[cfg(feature = "dialect-legacy")]
+        Dialect::Legacy,
+        #[cfg(feature = "dialect-v1")]
+        Dialect::V1,
+    ]
+}
+
+/// The lifecycle requests of `log` as `"verb component"` — `register`,
+/// `upload`, `prepare`, `execute`, `abort` (DELETE) and every verdict by its
+/// last path segment; reads (GET) left out.
+fn step_calls(log: &RwLock<Vec<String>>) -> Vec<String> {
+    log.read()
+        .iter()
+        .filter(|l| !l.starts_with("GET "))
+        .map(|l| {
+            let (method, path) = l.split_once(' ').unwrap();
+            let comp = path.split("/updates").next().unwrap();
+            let comp = comp.rsplit('/').next().unwrap();
+            let verb = if method == "POST" && path.ends_with("/updates") {
+                "register"
+            } else if path.contains("/bulk-data/") {
+                "upload"
+            } else if method == "DELETE" {
+                "abort"
+            } else {
+                path.rsplit('/').next().unwrap()
+            };
+            format!("{verb} {comp}")
+        })
+        .collect()
+}
+
+/// Stage one step of `ecu1`, `ecu2`, `ecu3` on `dialect`, a PUT ending with
+/// `fail_put` answering 500; the result, the request log and the backends.
+async fn three_job_step_on(
+    dialect: Dialect,
+    fail_put: Option<&'static str>,
+) -> (
+    Result<Vec<EcuStatus>, EngineError>,
+    Arc<RwLock<Vec<String>>>,
+    Vec<Arc<TestBackend>>,
+) {
+    let ecus: Vec<Arc<TestBackend>> = ["ecu1", "ecu2", "ecu3"]
+        .iter()
+        .map(|id| Arc::new(TestBackend::new(id)))
+        .collect();
+    let backends: HashMap<String, Arc<dyn DiagnosticBackend>> = ecus
+        .iter()
+        .map(|b| {
+            let backend: Arc<dyn DiagnosticBackend> = b.clone();
+            (b.info.id.clone(), backend)
+        })
+        .collect();
+    let (url, log) = serve_logged(backends, false, axum::Router::new(), false, fail_put).await;
+    let result = engine(&url)
+        .with_dialect(dialect)
+        .stage_all(&plan(&[
+            ("ecu1", &[0x01]),
+            ("ecu2", &[0x02]),
+            ("ecu3", &[0x03]),
+        ]))
+        .await;
+    (result, log, ecus)
+}
+
+#[tokio::test]
+async fn step_prepares_every_job_before_it_executes_any() {
+    // The device protocol's orchestrator sequence: register, upload and prepare
+    // each component (each prepare waited out to completed), only then execute
+    // each — so no registration or upload ever follows an arm.
+    for dialect in dialects() {
+        let (result, log, _) = three_job_step_on(dialect, None).await;
+        let statuses = result.unwrap_or_else(|e| panic!("{dialect:?}: {e}"));
+        assert!(
+            statuses.iter().all(|e| e.state == EcuState::Staged),
+            "{dialect:?}: {statuses:?}"
+        );
+        assert_eq!(
+            step_calls(&log),
+            [
+                "register ecu1",
+                "upload ecu1",
+                "prepare ecu1",
+                "register ecu2",
+                "upload ecu2",
+                "prepare ecu2",
+                "register ecu3",
+                "upload ecu3",
+                "prepare ecu3",
+                "execute ecu1",
+                "execute ecu2",
+                "execute ecu3",
+            ],
+            "{dialect:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn step_transfer_failure_aborts_what_it_registered_and_arms_nothing() {
+    // ecu2's prepare fails: ecu2's own update is aborted as before, ecu1's
+    // (prepared, never executed) is aborted too; no execute, no rollback, no
+    // verdict was ever sent, and ecu3 was never registered.
+    for dialect in dialects() {
+        let (result, log, ecus) =
+            three_job_step_on(dialect, Some("/ecu2/updates/ecu2/prepare")).await;
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("ecu2"), "{dialect:?}: {msg}");
+        assert_eq!(
+            step_calls(&log),
+            [
+                "register ecu1",
+                "upload ecu1",
+                "prepare ecu1",
+                "register ecu2",
+                "upload ecu2",
+                "prepare ecu2",
+                "abort ecu2",
+                "abort ecu1",
+            ],
+            "{dialect:?}"
+        );
+        // Never finalized (no execute), never rolled back.
+        assert_eq!(
+            *ecus[0].flash_state.read(),
+            FlashState::AwaitingActivation,
+            "{dialect:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn step_execute_failure_rolls_back_the_executed_and_aborts_the_rest() {
+    // All three prepared; ecu2's execute fails: ecu1 (executed) is rolled back
+    // through the existing path, ecu2 is aborted as before, ecu3 is aborted
+    // without an execute.
+    for dialect in dialects() {
+        let (result, log, ecus) =
+            three_job_step_on(dialect, Some("/ecu2/updates/ecu2/execute")).await;
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("ecu2"), "{dialect:?}: {msg}");
+        assert_eq!(
+            step_calls(&log),
+            [
+                "register ecu1",
+                "upload ecu1",
+                "prepare ecu1",
+                "register ecu2",
+                "upload ecu2",
+                "prepare ecu2",
+                "register ecu3",
+                "upload ecu3",
+                "prepare ecu3",
+                "execute ecu1",
+                "execute ecu2",
+                "abort ecu2",
+                "abort ecu3",
+                "x-update-rollback ecu1",
+            ],
+            "{dialect:?}"
+        );
+        assert_eq!(
+            *ecus[0].flash_state.read(),
+            FlashState::RolledBack,
+            "{dialect:?}"
+        );
+        assert_eq!(
+            *ecus[2].flash_state.read(),
+            FlashState::AwaitingActivation,
+            "{dialect:?}"
+        );
+    }
+}
+
 /// Node-verdict op stubs at root-form `paths`: each answers `status`, or, for
 /// `None`, a completed commit of `vm1` echoing the nonce.
 fn verdict_routes(ops: &[(&'static str, Option<axum::http::StatusCode>)]) -> axum::Router {
@@ -3178,7 +3391,11 @@ async fn legacy_campaign_requests() -> Vec<String> {
 #[tokio::test]
 async fn legacy_campaign_requests_are_unchanged() {
     // The expected list is this body's output on the engine before the verdict
-    // scope existed (origin/main b8b3f59, SOVDd v0.1.16), pasted verbatim.
+    // scope existed (origin/main b8b3f59, SOVDd v0.1.16), pasted verbatim; step 1
+    // (two jobs) then changed by design when a step transferred every job before
+    // arming any: no staging-order probes, and ecu2's failed prepare aborts ecu1
+    // (prepared, never executed) instead of rolling it back. Step 0 (one job) is
+    // the same.
     assert_eq!(
         legacy_campaign_requests().await,
         [
@@ -3199,20 +3416,15 @@ async fn legacy_campaign_requests_are_unchanged() {
             "GET /vehicle/v1/components/vm1/updates/vm1/status",
             "GET /vehicle/v1/components/ecu1/data/x-ota-update-mode",
             "GET /vehicle/v1/components/ecu2/data/x-ota-update-mode",
-            "GET /vehicle/v1/components/ecu1/data/x-ota-update-mode",
-            "GET /vehicle/v1/components/ecu2/data/x-ota-update-mode",
             "POST /vehicle/v1/components/ecu1/updates",
             "PUT /vehicle/v1/components/ecu1/updates/ecu1/bulk-data/manifest",
             "PUT /vehicle/v1/components/ecu1/updates/ecu1/prepare",
-            "GET /vehicle/v1/components/ecu1/updates/ecu1/status",
-            "PUT /vehicle/v1/components/ecu1/updates/ecu1/execute",
             "GET /vehicle/v1/components/ecu1/updates/ecu1/status",
             "POST /vehicle/v1/components/ecu2/updates",
             "PUT /vehicle/v1/components/ecu2/updates/ecu2/bulk-data/manifest",
             "PUT /vehicle/v1/components/ecu2/updates/ecu2/prepare",
             "DELETE /vehicle/v1/components/ecu2/updates/ecu2",
-            "PUT /vehicle/v1/components/ecu1/updates/ecu1/x-update-rollback",
-            "GET /vehicle/v1/components/ecu1/updates/ecu1/status",
+            "DELETE /vehicle/v1/components/ecu1/updates/ecu1",
         ]
     );
 }
@@ -3491,14 +3703,14 @@ async fn v1_commit_settles_node_members_by_one_node_commit_and_the_rest_by_their
 
 #[cfg(feature = "dialect-v1")]
 #[tokio::test]
-async fn v1_staging_failure_rolls_node_members_back_by_one_node_rollback() {
-    // vm1 and vm2 are staged (not restarted) when ecu1's prepare fails: one node
+async fn v1_execute_failure_rolls_node_members_back_by_one_node_rollback() {
+    // vm1 and vm2 are executed (not restarted) when ecu1's execute fails: one node
     // rollback covers both, and no per-update verb reaches a member.
     let (vm1, vm2) = (node_member("vm1"), node_member("vm2"));
     let ecu1 = update_member("ecu1");
-    *ecu1.fail_flash.write() = Some("simulated flash failure".into());
     let dev = V1Device {
         members: &["vm1", "vm2"],
+        fail_execute_poll_of: Some("ecu1"),
         ..Default::default()
     };
     let (url, log) = serve_v1_device(backends_of(&[vm1.clone(), vm2.clone(), ecu1]), dev).await;
@@ -3513,6 +3725,37 @@ async fn v1_staging_failure_rolls_node_members_back_by_one_node_rollback() {
     );
     assert_eq!(*vm1.flash_state.read(), FlashState::RolledBack);
     assert_eq!(*vm2.flash_state.read(), FlashState::RolledBack);
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_transfer_failure_aborts_node_members_without_a_rollback() {
+    // ecu1's registration fails while vm1 and vm2 are prepared, not executed:
+    // nothing is armed, so both are aborted and no verdict is sent.
+    let (vm1, vm2) = (node_member("vm1"), node_member("vm2"));
+    let ecu1 = update_member("ecu1");
+    *ecu1.fail_flash.write() = Some("simulated flash failure".into());
+    let dev = V1Device {
+        members: &["vm1", "vm2"],
+        ..Default::default()
+    };
+    let (url, log) = serve_v1_device(backends_of(&[vm1.clone(), vm2.clone(), ecu1]), dev).await;
+
+    let p = plan(&[("vm1", &[0x01]), ("vm2", &[0x02]), ("ecu1", &[0x03])]);
+    let err = engine(&url).with_dialect(Dialect::V1).stage_all(&p).await;
+    assert!(err.unwrap_err().to_string().contains("ecu1"));
+
+    assert!(verdicts_sent(&log).is_empty(), "{:?}", verdicts_sent(&log));
+    assert!(logged(&log, "/execute").is_empty());
+    assert_eq!(
+        logged(&log, "DELETE "),
+        [
+            "DELETE /v1/components/vm1/updates/vm1",
+            "DELETE /v1/components/vm2/updates/vm2"
+        ]
+    );
+    assert_eq!(*vm1.flash_state.read(), FlashState::AwaitingActivation);
+    assert_eq!(*vm2.flash_state.read(), FlashState::AwaitingActivation);
 }
 
 #[cfg(feature = "dialect-v1")]

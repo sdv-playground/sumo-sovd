@@ -12,8 +12,8 @@ firmware update campaigns.
 Fleet Backend → [L1 campaign + L2 manifests + firmware]
      ↓
 sumo-sovd-orchestrator
-     ↓ per-ECU via SOVD API (JWT bearer; UDS unlock is server-side):
-     ↓   upload → flash → reset → commit
+     ↓ via SOVD API (JWT bearer; UDS unlock is server-side):
+     ↓   per step: upload + prepare all → execute all → reset → commit
      ↓
 SOVD Servers (vm-mgr, SOVDd, etc.)
 ```

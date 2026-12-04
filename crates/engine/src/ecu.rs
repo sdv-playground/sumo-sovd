@@ -29,9 +29,6 @@ pub(crate) struct StagingRun<'a> {
     /// `/v1`: the run already rolled back the node's pending trial. One node
     /// rollback covers every member of the node transaction, so it is sent once.
     pub node_trial_rolled_back: bool,
-    /// The update the current component's staging opened — kept when its
-    /// staging fails, so the engine can wait for it (see `wait_out_execute`).
-    pub opened: Option<String>,
 }
 
 /// Whether the device refused an update open because the component is still in
@@ -495,10 +492,17 @@ fn is_container_image_manifest(manifest: &sumo_onboard::Manifest) -> bool {
         })
 }
 
-/// Flash one job to staging — ends at AwaitingReboot for firmware updates.
-/// Does NOT reset the ECU (a campaign-level decision). **Precondition:** the
-/// driver has already unlocked the ECU (programming session + security).
-/// `run.opened` is set to the update this call opens.
+/// One job registered, uploaded and prepared — not yet executed, so nothing
+/// is armed. What [`execute_prepared`] needs to arm it.
+pub(crate) struct PreparedUpdate {
+    pub update_id: String,
+    pub update_type: UpdateType,
+}
+
+/// Transfer one job: register the update, upload its parts, prepare it — ends
+/// before execute, so it arms nothing (see [`execute_prepared`]). On any
+/// failure the update it registered is aborted. **Precondition:** the driver
+/// has already unlocked the ECU (programming session + security).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn flash_ecu_to_staging(
     job: &FlashJob,
@@ -509,8 +513,7 @@ pub(crate) async fn flash_ecu_to_staging(
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
     run: &mut StagingRun<'_>,
-) -> Result<EcuFlashResult, EngineError> {
-    run.opened = None;
+) -> Result<PreparedUpdate, EngineError> {
     let comp = &job.component_id;
     let gw = job.gateway_id.as_deref();
 
@@ -545,16 +548,14 @@ pub(crate) async fn flash_ecu_to_staging(
 
     let update_id =
         open_update_or_rollback_pending(&flash_client, comp, &pkg_name, &pkg_version, run).await?;
-    run.opened = Some(update_id.clone());
-    let e_update_id = update_id.clone();
     info!(component = %comp, update_id = %update_id, "opened /updates session");
 
-    // Stage to completion; on ANY staging failure, best-effort DELETE the
+    // Transfer to completion; on ANY failure, best-effort DELETE the
     // session so the device aborts and wipes the staging bank dir — otherwise
     // a failed upload (e.g. ENOSPC mid-payload) leaves partial files that eat
     // the partition until the next flash's prepare_target reclaims them, which
     // is exactly what makes the retry fail again on a full disk.
-    let staged: Result<EcuFlashResult, EngineError> = async {
+    let staged: Result<(), EngineError> = async {
         info!(component = %comp, size = job.envelope.len(), "uploading manifest");
         flash_client
             .upload_part("manifest", &job.envelope)
@@ -660,34 +661,62 @@ pub(crate) async fn flash_ecu_to_staging(
             }
         }
 
-        stage_lifecycle(&flash_client, comp, update_type, update_id).await
+        prepare_update(&flash_client, comp, update_type).await
     }
     .await;
 
     match staged {
-        Ok(result) => Ok(result),
+        Ok(()) => Ok(PreparedUpdate {
+            update_id,
+            update_type,
+        }),
         Err(e) => {
-            if let Err(de) = abort_update_session(
+            abort_or_warn(
                 server_url,
                 paths,
                 comp,
                 gw,
-                &e_update_id,
+                &update_id,
                 token,
                 insecure,
                 ca_cert_pem,
             )
-            .await
-            {
-                tracing::warn!(
-                    component = %comp,
-                    update_id = %e_update_id,
-                    error = %de,
-                    "staging failed AND session abort failed — partial staging may remain on device"
-                );
-            }
+            .await;
             Err(e)
         }
+    }
+}
+
+/// [`abort_update_session`], best effort: a failed abort is only warned.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn abort_or_warn(
+    server_url: &str,
+    paths: &Paths,
+    comp: &str,
+    gateway_id: Option<&str>,
+    update_id: &str,
+    token: &str,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) {
+    if let Err(de) = abort_update_session(
+        server_url,
+        paths,
+        comp,
+        gateway_id,
+        update_id,
+        token,
+        insecure,
+        ca_cert_pem,
+    )
+    .await
+    {
+        tracing::warn!(
+            component = %comp,
+            update_id = %update_id,
+            error = %de,
+            "staging failed AND session abort failed — partial staging may remain on device"
+        );
     }
 }
 
@@ -763,16 +792,13 @@ async fn abort_update_session(
     }
 }
 
-/// §7.18 prepare/execute lifecycle — called by [`flash_ecu_to_staging`]
-/// after the uploads succeed. The trailing half of what used to be inline
-/// in that function, extracted so the failure-abort wrapper above covers
-/// it too (execute failures must also abort + wipe, not just upload ones).
-async fn stage_lifecycle(
+/// §7.18.5 prepare — called by [`flash_ecu_to_staging`] after the uploads
+/// succeed, inside its failure-abort wrapper. A policy has nothing to prepare.
+async fn prepare_update(
     flash_client: &FlashClient,
     comp: &str,
     update_type: UpdateType,
-    update_id: String,
-) -> Result<EcuFlashResult, EngineError> {
+) -> Result<(), EngineError> {
     match update_type {
         UpdateType::Firmware | UpdateType::Application | UpdateType::Removal => {
             // §7.18.5 prepare: server runs verify_part + waits for staging.
@@ -798,6 +824,45 @@ async fn stage_lifecycle(
                     ),
                 });
             }
+        }
+        UpdateType::Policy => {}
+    }
+    Ok(())
+}
+
+/// §7.18.6 execute of a [`PreparedUpdate`] — arms it (banked firmware pauses at
+/// awaiting-verdict). Attaches a fresh flash client (no request). Does not
+/// abort on failure: the caller aborts what it did not arm.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_prepared(
+    job: &FlashJob,
+    prepared: &PreparedUpdate,
+    server_url: &str,
+    paths: &Paths,
+    token: &str,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<EcuFlashResult, EngineError> {
+    let comp = &job.component_id;
+    let (update_id, update_type) = (prepared.update_id.clone(), prepared.update_type);
+    match update_type {
+        UpdateType::Firmware | UpdateType::Application | UpdateType::Removal => {
+            let flash_client = build_flash_client(
+                server_url,
+                paths,
+                comp,
+                job.gateway_id.as_deref(),
+                token,
+                insecure,
+                ca_cert_pem,
+            )?;
+            flash_client
+                .attach(&update_id)
+                .await
+                .map_err(|e| EngineError::FlashFailed {
+                    component: comp.to_string(),
+                    message: format!("attach: {e}"),
+                })?;
 
             // §7.18.6 execute. Firmware opts into orchestrated mode (banked
             // pauses at awaiting-verdict; singleshot ignores the flag and
