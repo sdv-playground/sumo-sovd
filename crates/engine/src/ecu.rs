@@ -10,9 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
 use sovd_client::flash::{FlashClient, FlashConfig, FlashError, UpdateStatusBody};
-use sovd_client::{
-    OperationExecution, OperationStatus, Paths, SovdClient, SovdClientError, VerdictScope,
-};
+use sovd_client::{OperationExecution, OperationStatus, Paths, SovdClient, SovdClientError};
 use sovd_core::EntityStatus;
 use sumo_crypto::RustCryptoBackend;
 use sumo_onboard::Validator;
@@ -113,13 +111,10 @@ async fn open_update_or_rollback_pending(
     }
 }
 
-/// Roll back the confirmed pending trial of `comp`. On `/v1` the component's
-/// `capabilities.x-update.verdict_scope` decides: a member of the node transaction
-/// is rolled back by the node operation — once per run, since it covers every
-/// member (a later member's refusal in the same run is only reopened) — and the
-/// device refuses `x-ota-force-rollback` for it. Scope `update`, a device
-/// that states no scope, and the legacy tree take the component's
-/// `x-ota-force-rollback` as before.
+/// Roll back the confirmed pending trial of `comp`. On `/v1` rollback is a node
+/// operation: the node rollback, once per run, since it covers every member of
+/// the node transaction (a later refusal in the same run is only reopened). The
+/// legacy tree takes the component's `x-ota-force-rollback` as before.
 async fn roll_back_pending_trial(
     flash_client: &FlashClient,
     comp: &str,
@@ -127,25 +122,17 @@ async fn roll_back_pending_trial(
 ) -> Result<(), EngineError> {
     let cfg = flash_client.config();
     if cfg.paths.is_v1() {
+        if run.node_trial_rolled_back {
+            info!(component = %comp, "node trial already rolled back in this run — reopening");
+            return Ok(());
+        }
         let (url, paths) = (&cfg.connection.base_url, &cfg.paths);
         let (insecure, ca) = (cfg.insecure, cfg.ca_cert_pem.as_deref());
-        let token = cfg.connection.bearer.as_deref().unwrap_or("");
-        match component_verdict_scope(url, paths, comp, token, insecure, ca).await {
-            Some(VerdictScope::Node) if run.node_trial_rolled_back => {
-                info!(component = %comp, "node trial already rolled back in this run — reopening");
-                return Ok(());
-            }
-            Some(VerdictScope::Node) => {
-                let node_token = run.tokens.token("").await?;
-                info!(component = %comp, "pending trial is a node transaction — node rollback");
-                rollback_node_trials(url, paths, &[comp.to_string()], &node_token, insecure, ca)
-                    .await?;
-                run.node_trial_rolled_back = true;
-                return Ok(());
-            }
-            Some(VerdictScope::Other(scope)) => return Err(unknown_verdict_scope(comp, &scope)),
-            Some(VerdictScope::Update) | None => {}
-        }
+        let node_token = run.tokens.token("").await?;
+        info!(component = %comp, "pending trial — node rollback");
+        rollback_node_trials(url, paths, &[comp.to_string()], &node_token, insecure, ca).await?;
+        run.node_trial_rolled_back = true;
+        return Ok(());
     }
     flash_client
         .force_rollback()
@@ -154,73 +141,6 @@ async fn roll_back_pending_trial(
             component: comp.to_string(),
             message: format!("force_rollback of pending trial: {e}"),
         })
-}
-
-/// The error for a verdict scope this engine does not know: it sends no verdict
-/// it cannot place.
-pub(crate) fn unknown_verdict_scope(comp: &str, scope: &str) -> EngineError {
-    EngineError::FlashFailed {
-        component: comp.to_string(),
-        message: format!(
-            "device states x-update.verdict_scope {scope:?}, which this engine does not \
-             know — no verdict sent"
-        ),
-    }
-}
-
-/// `/v1`: the component's `capabilities.x-update.verdict_scope`, read at the
-/// top-level component id (like the update-mode probe). `None` when the device
-/// does not state it or the read fails.
-pub(crate) async fn component_verdict_scope(
-    server_url: &str,
-    paths: &Paths,
-    comp: &str,
-    token: &str,
-    insecure: bool,
-    ca_cert_pem: Option<&[u8]>,
-) -> Option<VerdictScope> {
-    let client = status_client(server_url, paths, token, insecure, ca_cert_pem).ok()?;
-    match client.get_component(comp).await {
-        Ok(c) => c.capabilities?.x_update?.verdict_scope,
-        Err(e) => {
-            debug!(component = %comp, error = %e, "component read failed — no capability scope");
-            None
-        }
-    }
-}
-
-/// `/v1`: the update's own `x-update.verdict_scope`, read off its status now.
-/// `None` when the status does not state it or cannot be read (e.g. the record
-/// is gone).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn update_verdict_scope(
-    server_url: &str,
-    paths: &Paths,
-    comp: &str,
-    gateway_id: Option<&str>,
-    update_id: &str,
-    token: &str,
-    insecure: bool,
-    ca_cert_pem: Option<&[u8]>,
-) -> Option<VerdictScope> {
-    let flash_client = build_flash_client(
-        server_url,
-        paths,
-        comp,
-        gateway_id,
-        token,
-        insecure,
-        ca_cert_pem,
-    )
-    .ok()?;
-    flash_client.attach(update_id).await.ok()?;
-    match flash_client.spec_status().await {
-        Ok(body) => body.verdict_scope().cloned(),
-        Err(e) => {
-            debug!(component = %comp, error = %e, "update status unreadable — no update scope");
-            None
-        }
-    }
 }
 
 /// An update in the middle of its execute: in phase execute, running, not yet
@@ -452,8 +372,6 @@ pub struct EcuFlashResult {
     /// `true` when `execute()` paused at `substate=awaiting-verdict` (banked +
     /// orchestrated) — reset then the verdict follow.
     pub awaiting_verdict: bool,
-    /// `/v1`: the `x-update.verdict_scope` the execute's final status stated.
-    pub verdict_scope: Option<VerdictScope>,
 }
 
 /// Classify a manifest by inspecting its SUIT command sequences.
@@ -908,7 +826,6 @@ pub(crate) async fn execute_prepared(
                 active_version: None,
                 previous_version: None,
                 awaiting_verdict,
-                verdict_scope: executed.verdict_scope().cloned(),
             });
         }
         UpdateType::Policy => {
@@ -922,7 +839,6 @@ pub(crate) async fn execute_prepared(
         active_version: None,
         previous_version: None,
         awaiting_verdict: false,
-        verdict_scope: None,
     })
 }
 

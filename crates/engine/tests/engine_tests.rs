@@ -438,6 +438,8 @@ async fn stage_and_reset(eng: &FlashEngine, p: &FlashPlan) -> Vec<EcuStatus> {
 // Tests
 // =============================================================================
 
+// The legacy tree's per-component verdict; on `/v1` see the verdict section.
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn engine_flash_and_commit() {
     let backend = Arc::new(TestBackend::new("ecu1"));
@@ -459,6 +461,7 @@ async fn engine_flash_and_commit() {
 /// Serve the real sovd-api for `ecu1`, logging the suffix of every per-component
 /// verdict PUT (`x-update-commit`, `x-ota-commit`, …) and answering 404 on the ones in
 /// `not_found` (a host predating them). Returns the base URL, the backend and the log.
+#[cfg(feature = "dialect-legacy")]
 async fn serve_per_component_verdicts(
     not_found: &'static [&'static str],
 ) -> (String, Arc<TestBackend>, Arc<RwLock<Vec<String>>>) {
@@ -497,6 +500,8 @@ async fn serve_per_component_verdicts(
     (format!("http://127.0.0.1:{port}"), backend, verdicts)
 }
 
+// The legacy tree's per-component verdict; on `/v1` see the verdict section.
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn per_component_verdict_uses_x_update_commit() {
     // A current host: `commit_one` PUTs `…/updates/{id}/x-update-commit` and nothing
@@ -535,25 +540,8 @@ async fn per_component_verdict_falls_back_to_x_ota_commit_on_404() {
     assert_eq!(ecus[0].state, EcuState::Committed);
 }
 
-#[cfg(feature = "dialect-v1")]
-#[tokio::test]
-async fn v1_per_component_verdict_404_does_not_fall_back_to_x_ota_commit() {
-    // On `/v1` the 404 on `x-update-commit` is the answer: no `x-ota-commit` PUT.
-    let (url, _backend, verdicts) = serve_per_component_verdicts(&["x-update-commit"]).await;
-    let eng = engine(&url).with_dialect(Dialect::V1);
-
-    let mut ecus = stage_and_reset(&eng, &plan(&[("ecu1", &[0xDE, 0xAD])])).await;
-    assert_eq!(ecus[0].state, EcuState::Activated);
-
-    let msg = eng.commit_all(&mut ecus).await.unwrap_err().to_string();
-    assert!(
-        msg.contains("x-update-commit") && msg.contains("404"),
-        "{msg}"
-    );
-    assert_eq!(*verdicts.read(), vec!["x-update-commit".to_string()]);
-    assert_ne!(ecus[0].state, EcuState::Committed);
-}
-
+// The legacy tree's per-component verdict; on `/v1` see the verdict section.
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn engine_flash_and_rollback() {
     let backend = Arc::new(TestBackend::new("ecu1"));
@@ -569,6 +557,8 @@ async fn engine_flash_and_rollback() {
     assert_eq!(*backend.flash_state.read(), FlashState::RolledBack);
 }
 
+// The legacy tree's per-component verdict; on `/v1` see the verdict section.
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn engine_multi_ecu_flash_and_commit() {
     let b1 = Arc::new(TestBackend::new("ecu1"));
@@ -2643,7 +2633,9 @@ async fn cameup_is_healthy_only_when_all_came_up() {
 }
 
 /// A gate that always reports unhealthy — drives the abort/rollback path.
+#[cfg(feature = "dialect-legacy")]
 struct Unhealthy;
+#[cfg(feature = "dialect-legacy")]
 #[async_trait]
 impl HealthCheck for Unhealthy {
     async fn is_healthy(&self, _ecus: &[EcuStatus]) -> Result<bool, EngineError> {
@@ -2651,6 +2643,8 @@ impl HealthCheck for Unhealthy {
     }
 }
 
+// The legacy tree's per-component verdict; on `/v1` see the verdict section.
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn run_campaign_commits_each_healthy_step() {
     let b1 = Arc::new(TestBackend::new("ecu1"));
@@ -2699,6 +2693,8 @@ async fn run_campaign_no_commit_leaves_the_trial() {
     assert_ne!(*b1.flash_state.read(), FlashState::Committed);
 }
 
+// The legacy tree's per-component verdict; on `/v1` see the verdict section.
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn run_campaign_unhealthy_step_rolls_back_and_aborts() {
     let b1 = Arc::new(TestBackend::new("ecu1"));
@@ -2740,6 +2736,17 @@ async fn serve_logged(
     refuse_first_open: bool,
     fail_put: Option<&'static str>,
 ) -> (String, Arc<RwLock<Vec<String>>>) {
+    serve_logged_with(backends, node, |_| routes, refuse_first_open, fail_put).await
+}
+
+/// [`serve_logged`] with the embedder's routes built on the served state.
+async fn serve_logged_with(
+    backends: HashMap<String, Arc<dyn DiagnosticBackend>>,
+    node: bool,
+    routes: impl FnOnce(&sovd_api::AppState) -> axum::Router,
+    refuse_first_open: bool,
+    fail_put: Option<&'static str>,
+) -> (String, Arc<RwLock<Vec<String>>>) {
     use axum::response::IntoResponse;
     let mut state = sovd_api::AppState::new(backends);
     if node {
@@ -2747,7 +2754,7 @@ async fn serve_logged(
             .with_node(sovd_api::NodeTopology::new("hpc", "test node"))
             .unwrap();
     }
-    let router = sovd_api::create_router(state.clone()).merge(routes);
+    let router = sovd_api::create_router(state.clone()).merge(routes(&state));
     let log = Arc::new(RwLock::new(Vec::<String>::new()));
     let opens = Arc::new(AtomicU32::new(0));
     let log_l = log.clone();
@@ -2864,7 +2871,10 @@ async fn v1_node_update_state_is_read_in_the_node_form_and_unwrapped() {
     let (result, log) = trial_recovery_on(
         Dialect::V1,
         true,
-        trial_state_route("/v1/data/x-update-state", true),
+        trial_state_route("/v1/data/x-update-state", true).merge(verdict_routes(&[(
+            "/v1/operations/x-update-rollback/executions",
+            None,
+        )])),
     )
     .await;
     let statuses = result.expect("confirmed in-trial ⇒ rollback + reopen succeeds");
@@ -2873,7 +2883,15 @@ async fn v1_node_update_state_is_read_in_the_node_form_and_unwrapped() {
         logged(&log, "update-state"),
         ["GET /v1/components/hpc/data/x-update-state"]
     );
-    assert_eq!(logged(&log, "x-ota-force-rollback").len(), 1);
+    assert!(logged(&log, "x-ota-force-rollback").is_empty());
+    assert_eq!(
+        logged(
+            &log,
+            "POST /v1/components/hpc/operations/x-update-rollback/executions"
+        )
+        .len(),
+        1
+    );
     assert_v1_only(&log, Some("hpc"));
 }
 
@@ -2883,7 +2901,10 @@ async fn v1_flat_update_state_is_read_at_the_root_and_unwrapped() {
     let (result, log) = trial_recovery_on(
         Dialect::V1,
         false,
-        trial_state_route("/v1/data/x-update-state", true),
+        trial_state_route("/v1/data/x-update-state", true).merge(verdict_routes(&[(
+            "/v1/operations/x-update-rollback/executions",
+            None,
+        )])),
     )
     .await;
     let statuses = result.expect("confirmed in-trial ⇒ rollback + reopen succeeds");
@@ -2892,7 +2913,11 @@ async fn v1_flat_update_state_is_read_at_the_root_and_unwrapped() {
         logged(&log, "update-state"),
         ["GET /v1/data/x-update-state"]
     );
-    assert_eq!(logged(&log, "x-ota-force-rollback").len(), 1);
+    assert!(logged(&log, "x-ota-force-rollback").is_empty());
+    assert_eq!(
+        logged(&log, "POST /v1/operations/x-update-rollback/executions").len(),
+        1
+    );
     assert_v1_only(&log, None);
 }
 
@@ -3130,12 +3155,14 @@ async fn step_transfer_failure_aborts_what_it_registered_and_arms_nothing() {
     }
 }
 
+#[cfg(feature = "dialect-legacy")]
 #[tokio::test]
 async fn step_execute_failure_rolls_back_the_executed_and_aborts_the_rest() {
     // All three prepared; ecu2's execute fails: ecu1 (executed) is rolled back
     // through the existing path, ecu2 is aborted as before, ecu3 is aborted
-    // without an execute.
-    for dialect in dialects() {
+    // without an execute. (`/v1` rolls back by the node operation: see
+    // `v1_execute_failure_*`.)
+    for dialect in [Dialect::Legacy] {
         let (result, log, ecus) =
             three_job_step_on(dialect, Some("/ecu2/updates/ecu2/execute")).await;
         let msg = result.unwrap_err().to_string();
@@ -3174,11 +3201,17 @@ async fn step_execute_failure_rolls_back_the_executed_and_aborts_the_rest() {
 }
 
 /// Node-verdict op stubs at root-form `paths`: each answers `status`, or, for
-/// `None`, a completed commit of `vm1` echoing the nonce.
+/// `None`, a completed commit (rollback, on a rollback path) of `vm1` echoing
+/// the nonce.
 fn verdict_routes(ops: &[(&'static str, Option<axum::http::StatusCode>)]) -> axum::Router {
     use axum::response::IntoResponse;
     let mut router = axum::Router::new();
     for &(path, status) in ops {
+        let (op, acted) = if path.contains("x-update-rollback") {
+            ("x-update-rollback", "rolled_back")
+        } else {
+            ("x-update-commit", "committed")
+        };
         router = router.route(
             path,
             axum::routing::post(
@@ -3186,11 +3219,13 @@ fn verdict_routes(ops: &[(&'static str, Option<axum::http::StatusCode>)]) -> axu
                     if let Some(status) = status {
                         return (status, "refused").into_response();
                     }
+                    let mut result = serde_json::json!({ "skipped": [] });
+                    result[acted] = serde_json::json!(["vm1"]);
                     axum::Json(serde_json::json!({
                         "execution_id": "exec-1",
-                        "operation_id": "x-update-commit",
+                        "operation_id": op,
                         "status": "completed",
-                        "result": { "committed": ["vm1"], "skipped": [] },
+                        "result": result,
                         "started_at": chrono::Utc::now().to_rfc3339(),
                         "nonce": body["nonce"],
                     }))
@@ -3347,12 +3382,24 @@ async fn v1_discovery_failure_fails_the_request_without_falling_back() {
 #[cfg(feature = "dialect-v1")]
 #[tokio::test]
 async fn v1_node_server_full_flash_end_to_end() {
-    // guard → stage → local reset → commit against the real sovd-api as node
-    // `hpc`: every request in the node form, the node discovered once.
+    // guard → stage → local reset → node commit against the real sovd-api as
+    // node `hpc`: every request in the node form, the node discovered once.
     let backend = Arc::new(TestBackend::new("ecu1"));
     let mut backends: HashMap<String, Arc<dyn DiagnosticBackend>> = HashMap::new();
     backends.insert("ecu1".into(), backend.clone());
-    let (url, log) = serve_logged(backends, true, axum::Router::new(), false, None).await;
+    let commit = |state: &sovd_api::AppState| {
+        axum::Router::new().route(
+            "/v1/operations/x-update-commit/executions",
+            node_verdict_op(
+                state.clone(),
+                &["ecu1"],
+                "x-update-commit",
+                sovd_api::state::Verdict::Commit,
+                "committed",
+            ),
+        )
+    };
+    let (url, log) = serve_logged_with(backends, true, commit, false, None).await;
     let report = engine(&url)
         .with_dialect(Dialect::V1)
         .run(plan(&[("ecu1", &[0xDE, 0xAD])]))
@@ -3376,6 +3423,10 @@ async fn v1_node_server_full_flash_end_to_end() {
         1
     );
     assert!(!logged(&log, "/subcomponents/ecu1/updates").is_empty());
+    assert_eq!(
+        logged(&log, "x-update-commit"),
+        ["POST /v1/components/hpc/operations/x-update-commit/executions"]
+    );
     assert_v1_only(&log, Some("hpc"));
 }
 
@@ -3453,7 +3504,7 @@ async fn legacy_campaign_requests_are_unchanged() {
 }
 
 // =============================================================================
-// Verdict scope on `/v1` — the device states how each update is settled
+// Verdicts on `/v1` — node operations only, whatever scope the device states
 // =============================================================================
 
 /// How the fake `/v1` device's update-status bodies state `x-update.verdict_scope`.
@@ -3682,17 +3733,17 @@ fn update_member(id: &str) -> Arc<TestBackend> {
 
 #[cfg(feature = "dialect-v1")]
 #[tokio::test]
-async fn v1_commit_settles_node_members_by_one_node_commit_and_the_rest_by_their_own() {
-    // vm1 and vm2 are members of the node transaction, ecu1 settles its own update.
-    // The step's grouping (no forced node reset) would commit each update on its
-    // own; the device's scopes win: one node commit, ecu1's own commit.
+async fn v1_commit_settles_every_update_of_the_step_by_one_node_commit() {
+    // vm1 and vm2 state scope `node`, ecu1 states `update`: commit is a node
+    // operation, so one node commit settles the step and no per-update verdict
+    // is sent.
     let (vm1, vm2, ecu1) = (
         node_member("vm1"),
         node_member("vm2"),
         update_member("ecu1"),
     );
     let dev = V1Device {
-        members: &["vm1", "vm2"],
+        members: &["vm1", "vm2", "ecu1"],
         ..Default::default()
     };
     let (url, log) =
@@ -3705,10 +3756,7 @@ async fn v1_commit_settles_node_members_by_one_node_commit_and_the_rest_by_their
 
     assert_eq!(
         verdicts_sent(&log),
-        [
-            "POST /v1/operations/x-update-commit/executions",
-            "PUT /v1/components/ecu1/updates/ecu1/x-update-commit"
-        ]
+        ["POST /v1/operations/x-update-commit/executions"]
     );
     assert!(
         ecus.iter().all(|e| e.state == EcuState::Committed),
@@ -3748,6 +3796,35 @@ async fn v1_execute_failure_rolls_node_members_back_by_one_node_rollback() {
     );
     assert_eq!(*vm1.flash_state.read(), FlashState::RolledBack);
     assert_eq!(*vm2.flash_state.read(), FlashState::RolledBack);
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_execute_failure_rolls_mixed_scopes_back_by_one_node_rollback() {
+    // vm1 (scope `node`) and ecu1 (scope `update`) are executed when vm2's
+    // execute fails: one node rollback covers both, no per-update verb is sent.
+    let (vm1, ecu1, vm2) = (
+        node_member("vm1"),
+        update_member("ecu1"),
+        node_member("vm2"),
+    );
+    let dev = V1Device {
+        members: &["vm1", "ecu1"],
+        fail_execute_poll_of: Some("vm2"),
+        ..Default::default()
+    };
+    let (url, log) = serve_v1_device(backends_of(&[vm1.clone(), ecu1.clone(), vm2]), dev).await;
+
+    let p = plan(&[("vm1", &[0x01]), ("ecu1", &[0x02]), ("vm2", &[0x03])]);
+    let err = engine(&url).with_dialect(Dialect::V1).stage_all(&p).await;
+    assert!(err.unwrap_err().to_string().contains("vm2"));
+
+    assert_eq!(
+        verdicts_sent(&log),
+        ["POST /v1/operations/x-update-rollback/executions"]
+    );
+    assert_eq!(*vm1.flash_state.read(), FlashState::RolledBack);
+    assert_eq!(*ecu1.flash_state.read(), FlashState::RolledBack);
 }
 
 #[cfg(feature = "dialect-v1")]
@@ -3847,8 +3924,11 @@ async fn v1_trial_recovery_of_node_members_is_one_node_rollback() {
 
 #[cfg(feature = "dialect-v1")]
 #[tokio::test]
-async fn v1_trial_recovery_of_an_update_member_is_its_force_rollback() {
+async fn v1_trial_recovery_of_an_update_member_is_the_node_rollback() {
+    // vm1 states scope `update`: rollback is still a node operation, never its
+    // force-rollback.
     let dev = V1Device {
+        members: &["vm1"],
         in_trial: &["vm1"],
         ..Default::default()
     };
@@ -3863,7 +3943,7 @@ async fn v1_trial_recovery_of_an_update_member_is_its_force_rollback() {
     assert_eq!(statuses[0].state, EcuState::Staged);
     assert_eq!(
         verdicts_sent(&log),
-        ["PUT /v1/components/vm1/x-ota-force-rollback"]
+        ["POST /v1/operations/x-update-rollback/executions"]
     );
 }
 
@@ -3930,10 +4010,10 @@ async fn application_settled(
 
 #[cfg(feature = "dialect-v1")]
 #[tokio::test]
-async fn v1_application_waiting_for_a_verdict_is_settled_by_its_own_commit() {
+async fn v1_application_stating_update_scope_is_settled_by_the_node_commit() {
     assert_eq!(
-        application_settled(update_member("app1"), &[]).await,
-        ["PUT /v1/components/app1/updates/app1/x-update-commit"]
+        application_settled(update_member("app1"), &["app1"]).await,
+        ["POST /v1/operations/x-update-commit/executions"]
     );
 }
 
@@ -3948,31 +4028,73 @@ async fn v1_application_of_a_node_member_is_settled_by_the_node_commit() {
 
 #[cfg(feature = "dialect-v1")]
 #[tokio::test]
-async fn v1_scope_missing_from_the_status_is_read_from_the_capabilities() {
-    let dev = V1Device {
-        status_scope: StatusScope::Hidden,
-        members: &["vm1"],
-        ..Default::default()
-    };
-    let (url, log) = serve_v1_device(backends_of(&[node_member("vm1")]), dev).await;
-    let eng = engine(&url).with_dialect(Dialect::V1);
+async fn v1_whatever_scope_the_device_states_one_node_verdict_settles_the_step() {
+    // Scope `node`, `update`, none, or one the engine does not know: the engine
+    // does not ask (no component read for a scope) and settles the step by one
+    // node commit or rollback, no per-update verdict.
+    let cases = [
+        (true, StatusScope::Served),
+        (false, StatusScope::Served),
+        (true, StatusScope::Hidden),
+        (true, StatusScope::Replaced("fleet")),
+    ];
+    for (node, status_scope) in cases {
+        let member = if node { node_member } else { update_member };
+        for commit in [true, false] {
+            let (vm1, ecu1) = (member("vm1"), member("ecu1"));
+            let dev = V1Device {
+                status_scope,
+                members: &["vm1", "ecu1"],
+                ..Default::default()
+            };
+            let (url, log) = serve_v1_device(backends_of(&[vm1.clone(), ecu1.clone()]), dev).await;
+            let eng = engine(&url).with_dialect(Dialect::V1);
+            let p = plan(&[("vm1", &[0x01]), ("ecu1", &[0x02])]);
+            // The verdict alone is under test: the step's restart is skipped.
+            let mut ecus = eng.stage_all(&p).await.unwrap();
+            for e in &mut ecus {
+                e.state = EcuState::Activated;
+            }
+            for b in [&vm1, &ecu1] {
+                *b.flash_state.write() = FlashState::Activated;
+            }
 
-    let mut ecus = stage_and_reset(&eng, &plan(&[("vm1", &[0x01])])).await;
-    eng.commit_all(&mut ecus).await.unwrap();
-
-    assert_eq!(
-        verdicts_sent(&log),
-        ["POST /v1/operations/x-update-commit/executions"]
-    );
-    assert!(log.read().iter().any(|l| l == "GET /v1/components/vm1"));
-    assert_eq!(ecus[0].state, EcuState::Committed);
+            let (op, state, flash) = if commit {
+                eng.commit_all(&mut ecus).await.unwrap();
+                (
+                    "x-update-commit",
+                    EcuState::Committed,
+                    FlashState::Committed,
+                )
+            } else {
+                eng.rollback_all(&mut ecus).await.unwrap();
+                (
+                    "x-update-rollback",
+                    EcuState::RolledBack,
+                    FlashState::RolledBack,
+                )
+            };
+            assert_eq!(
+                verdicts_sent(&log),
+                [format!("POST /v1/operations/{op}/executions")]
+            );
+            assert!(
+                !log.read()
+                    .iter()
+                    .any(|l| l == "GET /v1/components/vm1" || l == "GET /v1/components/ecu1"),
+                "a component read for a scope"
+            );
+            assert!(ecus.iter().all(|e| e.state == state), "{ecus:?}");
+            assert_eq!(*vm1.flash_state.read(), flash);
+            assert_eq!(*ecu1.flash_state.read(), flash);
+        }
+    }
 }
 
 #[cfg(feature = "dialect-v1")]
 #[tokio::test]
-async fn v1_scope_stated_nowhere_keeps_the_forced_reset_rule() {
-    // Neither the status nor the capabilities state a scope: the step's
-    // `force_ecu_reset` decides, as before.
+async fn v1_forced_node_reset_does_not_change_the_verdict() {
+    // With or without the step's `force_ecu_reset`, one node commit.
     let dev = V1Device {
         status_scope: StatusScope::Hidden,
         members: &["vm1"],
@@ -3985,7 +4107,7 @@ async fn v1_scope_stated_nowhere_keeps_the_forced_reset_rule() {
     eng.commit_all(&mut ecus).await.unwrap();
     assert_eq!(
         verdicts_sent(&log),
-        ["PUT /v1/components/vm1/updates/vm1/x-update-commit"]
+        ["POST /v1/operations/x-update-commit/executions"]
     );
 
     log.write().clear();
@@ -3999,27 +4121,4 @@ async fn v1_scope_stated_nowhere_keeps_the_forced_reset_rule() {
         verdicts_sent(&log),
         ["POST /v1/operations/x-update-commit/executions"]
     );
-}
-
-#[cfg(feature = "dialect-v1")]
-#[tokio::test]
-async fn v1_unknown_scope_sends_no_verdict() {
-    let dev = V1Device {
-        status_scope: StatusScope::Replaced("fleet"),
-        members: &["vm1"],
-        ..Default::default()
-    };
-    let (url, log) = serve_v1_device(backends_of(&[node_member("vm1")]), dev).await;
-    let eng = engine(&url).with_dialect(Dialect::V1);
-
-    let mut ecus = stage_and_reset(&eng, &plan(&[("vm1", &[0x01])])).await;
-    let msg = eng.commit_all(&mut ecus).await.unwrap_err().to_string();
-    assert!(
-        msg.contains("\"fleet\"") && msg.contains("no verdict sent"),
-        "{msg}"
-    );
-    let msg = eng.rollback_all(&mut ecus).await.unwrap_err().to_string();
-    assert!(msg.contains("\"fleet\""), "{msg}");
-    assert!(verdicts_sent(&log).is_empty(), "{:?}", verdicts_sent(&log));
-    assert_eq!(ecus[0].state, EcuState::Activated);
 }
