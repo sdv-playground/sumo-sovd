@@ -632,7 +632,8 @@ async fn serve_owed_reboot_gate(
                     let method = req.method().clone();
                     let path = req.uri().path().to_string();
                     let is_open = method == axum::http::Method::POST && path.ends_with("/updates");
-                    let is_upload = path.contains("/bulk-data/");
+                    let is_upload = path.contains("/bulk-data/")
+                        || (method == axum::http::Method::POST && path.ends_with("/bulk-data"));
                     if (is_open || is_upload) && armed.load(Ordering::SeqCst) {
                         // The device gate: no new flash while a reboot is owed.
                         return (
@@ -1041,6 +1042,28 @@ async fn serve_part_resume(
                     if method == axum::http::Method::PUT {
                         if let Some((_, part)) = path.split_once("/bulk-data/") {
                             let part = part.replace("%23", "#");
+                            if part != "manifest" {
+                                puts.write().push(part);
+                            }
+                        }
+                    } else if method == axum::http::Method::POST && path.ends_with("/bulk-data") {
+                        // The part is named by the quoted `filename` of the
+                        // part's Content-Disposition (`\` escapes `"` and `\`).
+                        let disp = req
+                            .headers()
+                            .get(axum::http::header::CONTENT_DISPOSITION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default();
+                        if let Some((_, quoted)) = disp.split_once("filename=\"") {
+                            let mut part = String::new();
+                            let mut chars = quoted.chars();
+                            while let Some(c) = chars.next() {
+                                match c {
+                                    '"' => break,
+                                    '\\' => part.extend(chars.next()),
+                                    c => part.push(c),
+                                }
+                            }
                             if part != "manifest" {
                                 puts.write().push(part);
                             }
@@ -2996,7 +3019,7 @@ fn step_calls(log: &RwLock<Vec<String>>) -> Vec<String> {
             let comp = comp.rsplit('/').next().unwrap();
             let verb = if method == "POST" && path.ends_with("/updates") {
                 "register"
-            } else if path.contains("/bulk-data/") {
+            } else if path.contains("/bulk-data/") || path.ends_with("/bulk-data") {
                 "upload"
             } else if method == "DELETE" {
                 "abort"
