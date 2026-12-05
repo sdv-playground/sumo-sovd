@@ -18,7 +18,9 @@ pub struct FlashPlan {
 /// jobs flashed and activated **together**, plus the step's activation mode.
 /// `force_ecu_reset = true` (a banked group) coalesces the whole set through ONE
 /// node reboot; `false` (a singleshot component) respects each component's declared
-/// `reset_kind`. The driver groups an ordered plan into steps — singleshot ones
+/// `reset_kind`. Either way a member whose update is already in effect and owes
+/// no restart (`reset_kind` `none`, state `EXECUTED`) is not restarted; a step
+/// where no member owes one restarts nothing. The driver groups an ordered plan into steps — singleshot ones
 /// alone, then the banked group — from the device's `x-ota-update-mode`.
 pub struct CampaignStep {
     pub jobs: Vec<FlashJob>,

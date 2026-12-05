@@ -69,6 +69,11 @@ struct TestBackend {
     /// How long `finalize_flash` takes — an update stays in the middle of its
     /// execute meanwhile.
     finalize_delay: std::time::Duration,
+    /// The reset kind the component declares (served as `x-ota-reset-kind`).
+    reset_kind: sovd_core::ResetKind,
+    /// Whether `finalize_flash` leaves the update in effect (`Activated`, served
+    /// as `EXECUTED`) rather than awaiting a restart.
+    in_effect_on_execute: bool,
 }
 
 impl TestBackend {
@@ -103,6 +108,8 @@ impl TestBackend {
             shape: "unknown",
             scope: sovd_core::VerdictScope::Update,
             finalize_delay: std::time::Duration::ZERO,
+            reset_kind: sovd_core::ResetKind::Local,
+            in_effect_on_execute: false,
         }
     }
 
@@ -126,6 +133,21 @@ impl TestBackend {
     #[cfg(feature = "dialect-v1")]
     fn with_finalize_delay(mut self, delay: std::time::Duration) -> Self {
         self.finalize_delay = delay;
+        self
+    }
+
+    /// Declare `reset_kind` (served as each update's `x-ota-reset-kind`).
+    #[cfg(feature = "dialect-v1")]
+    fn with_reset_kind(mut self, reset_kind: sovd_core::ResetKind) -> Self {
+        self.reset_kind = reset_kind;
+        self
+    }
+
+    /// Put an update in effect by its execute alone: the update is `EXECUTED`
+    /// with no restart.
+    #[cfg(feature = "dialect-v1")]
+    fn in_effect_on_execute(mut self) -> Self {
+        self.in_effect_on_execute = true;
         self
     }
 
@@ -331,7 +353,11 @@ impl DiagnosticBackend for TestBackend {
     }
     async fn finalize_flash(&self) -> BackendResult<()> {
         tokio::time::sleep(self.finalize_delay).await;
-        *self.flash_state.write() = FlashState::AwaitingReboot;
+        *self.flash_state.write() = if self.in_effect_on_execute {
+            FlashState::Activated
+        } else {
+            FlashState::AwaitingReboot
+        };
         Ok(())
     }
     fn update_shape(&self) -> &'static str {
@@ -377,7 +403,7 @@ impl DiagnosticBackend for TestBackend {
             state: *self.flash_state.read(),
             active_version: Some("1.0.0".into()),
             previous_version: Some("0.9.0".into()),
-            reset_kind: sovd_core::ResetKind::Local,
+            reset_kind: self.reset_kind,
         })
     }
     async fn commit_flash(&self) -> BackendResult<()> {
@@ -3701,8 +3727,8 @@ fn node_verdict_op(
 }
 
 /// Serve the real sovd-api (flat `/v1`) for `backends` plus the embedder's node
-/// verdict operations and `dev`'s behaviour, logging every request as
-/// `"METHOD path"`.
+/// verdict operations and node restart (every backend restarts) and `dev`'s
+/// behaviour, logging every request as `"METHOD path"`.
 #[cfg(feature = "dialect-v1")]
 async fn serve_v1_device(
     backends: HashMap<String, Arc<dyn DiagnosticBackend>>,
@@ -3710,8 +3736,21 @@ async fn serve_v1_device(
 ) -> (String, Arc<RwLock<Vec<String>>>) {
     use axum::response::IntoResponse;
     use sovd_api::state::Verdict;
+    let node: Vec<Arc<dyn DiagnosticBackend>> = backends.values().cloned().collect();
     let state = sovd_api::AppState::new(backends);
     let mut routes = axum::Router::new()
+        .route(
+            "/v1/status/restart",
+            axum::routing::put(move || {
+                let node = node.clone();
+                async move {
+                    for b in &node {
+                        b.ecu_reset(0x01).await.unwrap();
+                    }
+                    axum::http::StatusCode::ACCEPTED
+                }
+            }),
+        )
         .route(
             "/v1/operations/x-update-commit/executions",
             node_verdict_op(
@@ -4245,4 +4284,139 @@ async fn v1_forced_node_reset_does_not_change_the_verdict() {
         verdicts_sent(&log),
         ["POST /v1/operations/x-update-commit/executions"]
     );
+}
+
+/// A banked member of the node transaction declaring `reset_kind`; with
+/// `in_effect` its execute alone puts the update in effect (`EXECUTED`).
+#[cfg(feature = "dialect-v1")]
+fn member_owing(id: &str, reset_kind: sovd_core::ResetKind, in_effect: bool) -> Arc<TestBackend> {
+    let b = TestBackend::new(id)
+        .with_scope(sovd_core::VerdictScope::Node)
+        .with_reset_kind(reset_kind);
+    Arc::new(if in_effect {
+        b.in_effect_on_execute()
+    } else {
+        b
+    })
+}
+
+/// Run `members` as one forced (`force_ecu_reset`) campaign step on `/v1`, health
+/// gate [`CameUp`], then commit; the final statuses and the request log.
+#[cfg(feature = "dialect-v1")]
+async fn forced_step(
+    members: &[Arc<TestBackend>],
+    ids: &'static [&'static str],
+) -> (Vec<EcuStatus>, Arc<RwLock<Vec<String>>>) {
+    let dev = V1Device {
+        members: ids,
+        ..Default::default()
+    };
+    let (url, log) = serve_v1_device(backends_of(members), dev).await;
+    let steps = vec![CampaignStep {
+        jobs: ids.iter().map(|id| job(id, &[0x01])).collect(),
+        force_ecu_reset: true,
+    }];
+    let report = engine(&url)
+        .with_dialect(Dialect::V1)
+        .run_campaign(steps, &CameUp, false)
+        .await
+        .unwrap();
+    (report.ecus, log)
+}
+
+/// Every member's update ended committed, by the one node commit.
+#[cfg(feature = "dialect-v1")]
+fn assert_committed_by_the_node(
+    ecus: &[EcuStatus],
+    members: &[Arc<TestBackend>],
+    log: &RwLock<Vec<String>>,
+) {
+    assert!(
+        ecus.iter().all(|e| e.state == EcuState::Committed),
+        "{ecus:?}"
+    );
+    for b in members {
+        assert_eq!(
+            *b.flash_state.read(),
+            FlashState::Committed,
+            "{}",
+            b.info.id
+        );
+    }
+    assert_eq!(
+        verdicts_sent(log),
+        ["POST /v1/operations/x-update-commit/executions"]
+    );
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn forced_step_whose_updates_are_in_effect_issues_no_restart() {
+    // Every member reports `none` + `EXECUTED` after its execute (e.g. a rename
+    // only): nothing owes a restart, so even the forced step restarts nothing,
+    // and the node commit settles it.
+    use sovd_core::ResetKind;
+    let members = [
+        member_owing("vm1", ResetKind::None, true),
+        member_owing("vm2", ResetKind::None, true),
+    ];
+    let (ecus, log) = forced_step(&members, &["vm1", "vm2"]).await;
+
+    assert!(logged(&log, "/status/restart").is_empty(), "{log:?}");
+    assert!(members.iter().all(|b| b.reset_count() == 0));
+    assert_committed_by_the_node(&ecus, &members, &log);
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn forced_step_restarts_the_node_once_for_the_members_that_owe_it() {
+    // vm1 is in effect and owes nothing, vm2 owes a node restart: one node
+    // restart for vm2, and both are settled by the node commit.
+    use sovd_core::ResetKind;
+    let members = [
+        member_owing("vm1", ResetKind::None, true),
+        member_owing("vm2", ResetKind::RequiresEcuReset, false),
+    ];
+    let (ecus, log) = forced_step(&members, &["vm1", "vm2"]).await;
+
+    assert_eq!(logged(&log, "/status/restart"), ["PUT /v1/status/restart"]);
+    assert_committed_by_the_node(&ecus, &members, &log);
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn forced_step_restarts_an_update_owing_none_that_is_not_in_effect() {
+    // `none` alone is not enough: an update not yet `EXECUTED` keeps the forced
+    // node restart.
+    let members = [member_owing("vm1", sovd_core::ResetKind::None, false)];
+    let (ecus, log) = forced_step(&members, &["vm1"]).await;
+
+    assert_eq!(logged(&log, "/status/restart"), ["PUT /v1/status/restart"]);
+    assert_committed_by_the_node(&ecus, &members, &log);
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn forced_step_restarts_the_node_when_the_update_status_is_unreadable() {
+    // The status read fails (the update is not found): the forced step fails
+    // closed to its node restart and settles as before.
+    let members = [member_owing("vm1", sovd_core::ResetKind::None, true)];
+    let dev = V1Device {
+        members: &["vm1"],
+        ..Default::default()
+    };
+    let (url, log) = serve_v1_device(backends_of(&members), dev).await;
+    let eng = engine(&url)
+        .with_dialect(Dialect::V1)
+        .with_force_ecu_reset(true);
+
+    let mut ecus = eng.stage_all(&plan(&[("vm1", &[0x01])])).await.unwrap();
+    ecus[0].update_id = Some("gone".into());
+    eng.reset_all(&mut ecus).await.unwrap();
+    assert_eq!(ecus[0].state, EcuState::Activated);
+    assert_eq!(logged(&log, "/status/restart"), ["PUT /v1/status/restart"]);
+    assert!(!logged(&log, "GET /v1/components/vm1/updates/gone/status").is_empty());
+
+    eng.commit_all(&mut ecus).await.unwrap();
+    assert_committed_by_the_node(&ecus, &members, &log);
 }

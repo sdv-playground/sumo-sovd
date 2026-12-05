@@ -1955,8 +1955,10 @@ pub async fn trigger_local_restart(
 }
 
 /// Read a component's declared `reset_kind` off the `/updates` wire (the
-/// `x-ota-reset-kind` vendor field SOVDd captures at register time). Servers
-/// that omit it deserialise to `Local`.
+/// `x-ota-reset-kind` vendor field SOVDd captures at register time) and whether
+/// the update is already in effect (`x-update.state` `EXECUTED`: activated,
+/// awaiting its verdict). Servers that omit the kind deserialise to `Local`; a
+/// status without `x-update` is not in effect.
 #[allow(clippy::too_many_arguments)]
 pub async fn fetch_reset_kind(
     server_url: &str,
@@ -1967,7 +1969,7 @@ pub async fn fetch_reset_kind(
     token: &str,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
-) -> Result<sovd_core::ResetKind, EngineError> {
+) -> Result<(sovd_core::ResetKind, bool), EngineError> {
     let flash_client = build_flash_client(
         server_url,
         paths,
@@ -1991,7 +1993,11 @@ pub async fn fetch_reset_kind(
             component: component_id.to_string(),
             message: format!("spec_status: {e}"),
         })?;
-    Ok(status.reset_kind.unwrap_or_default())
+    let in_effect = status
+        .x_update
+        .as_ref()
+        .is_some_and(|x| x.state.eq_ignore_ascii_case("executed"));
+    Ok((status.reset_kind.unwrap_or_default(), in_effect))
 }
 
 /// Build a `FlashClient` for a component on the engine's resolved `paths`,

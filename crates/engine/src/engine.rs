@@ -367,6 +367,10 @@ impl FlashEngine {
     /// - `Local` → `PUT components/{id}/status/restart` per component, parallel.
     /// - `RequiresEcuReset` → ONE entity/gateway restart per parent ECU, then
     ///   poll that group in parallel. Coalesces RT + host-OS into one reboot.
+    /// - An update whose status says it is already in effect and owes no restart
+    ///   (`reset_kind` `none`, state `EXECUTED`) is `Activated` as it stands —
+    ///   also under `force_ecu_reset`; a step where nothing owes a restart sends
+    ///   no restart at all.
     pub async fn reset_all(&self, ecus: &mut [EcuStatus]) -> Result<(), EngineError> {
         // 1. Staged firmware components carry the update_id captured at staging.
         let mut staged: Vec<(String, Option<String>, String)> = Vec::new();
@@ -422,24 +426,49 @@ impl FlashEngine {
         // 2. Read each staged component's declared reset_kind off the wire.
         let mut local: Vec<(String, Option<String>, String)> = Vec::new();
         let mut by_ecu: BTreeMap<Option<String>, Vec<(String, String)>> = BTreeMap::new();
+        let mut none = 0usize;
         for (comp, gw, update_id) in &staged {
+            let token = self.token.token(comp).await?;
+            let read = ecu::fetch_reset_kind(
+                &self.server_url(),
+                &paths,
+                comp,
+                gw.as_deref(),
+                update_id,
+                &token,
+                self.insecure,
+                self.ca_cert_pem.as_deref(),
+            )
+            .await;
+            let read = match read {
+                Ok(read) => read,
+                // Fail CLOSED under the forced reboot: a needless restart is
+                // bounded, skipping an owed one is not.
+                Err(e) if self.force_ecu_reset => {
+                    warn!(
+                        component = %comp,
+                        error = %e,
+                        "update status unreadable — keeping the forced node restart"
+                    );
+                    (sovd_core::ResetKind::RequiresEcuReset, false)
+                }
+                Err(e) => return Err(e),
+            };
+            if let (sovd_core::ResetKind::None, true) = read {
+                // Already in effect and owes no restart: nothing to witness.
+                info!(component = %comp, "update in effect, no restart owed");
+                if let Some(s) = ecus.iter_mut().find(|s| &s.component_id == comp) {
+                    s.state = EcuState::Activated;
+                }
+                none += 1;
+                continue;
+            }
             let kind = if self.force_ecu_reset {
                 // Workshop campaign: activate the whole step with ONE node reboot,
                 // regardless of each component's declared (e.g. Local) reset_kind.
                 sovd_core::ResetKind::RequiresEcuReset
             } else {
-                let token = self.token.token(comp).await?;
-                ecu::fetch_reset_kind(
-                    &self.server_url(),
-                    &paths,
-                    comp,
-                    gw.as_deref(),
-                    update_id,
-                    &token,
-                    self.insecure,
-                    self.ca_cert_pem.as_deref(),
-                )
-                .await?
+                read.0
             };
             match kind {
                 sovd_core::ResetKind::None | sovd_core::ResetKind::Local => {
@@ -455,6 +484,7 @@ impl FlashEngine {
         }
 
         info!(
+            none,
             local = local.len(),
             requires_ecu_reset = by_ecu.values().map(|v| v.len()).sum::<usize>(),
             ecus_to_reboot = by_ecu.len(),
