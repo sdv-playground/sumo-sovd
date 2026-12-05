@@ -49,7 +49,9 @@ pub struct FlashEngine {
     /// Asked for the device's current base after a node or component restart;
     /// `None` (the default) keeps `server_url` fixed for the engine's lifetime.
     base_resolver: Option<Arc<dyn BaseResolver>>,
-    token: Arc<dyn TokenSource>,
+    /// The caller's token source behind the plain-http guard — see
+    /// [`with_dialect`](Self::with_dialect).
+    token: Arc<GuardedTokens>,
     trust_anchor: Vec<u8>,
     timeouts: EngineTimeouts,
     /// Skip TLS certificate verification on the device endpoint (the `curl -k`
@@ -89,16 +91,22 @@ impl FlashEngine {
         insecure: bool,
         ca_cert_pem: Option<Vec<u8>>,
     ) -> Self {
+        let server_url = Arc::new(RwLock::new(server_url.into()));
+        let dialect = Dialect::default();
         Self {
-            server_url: Arc::new(RwLock::new(server_url.into())),
+            token: Arc::new(GuardedTokens {
+                inner: token,
+                server_url: server_url.clone(),
+                v1: dialect_is_v1(dialect),
+            }),
+            server_url,
             base_resolver: None,
-            token,
             trust_anchor,
             timeouts,
             insecure,
             ca_cert_pem,
             force_ecu_reset: false,
-            dialect: Dialect::default(),
+            dialect,
             paths: Arc::default(),
         }
     }
@@ -109,9 +117,20 @@ impl FlashEngine {
     /// (`GET /v1/components`, see `SovdClient::discover_node`), and then speaks the
     /// node form on a node server, the flat `/v1` form otherwise; a failed
     /// discovery fails that request. There is no fallback between the trees.
+    ///
+    /// On `V1` the engine never sends a non-empty bearer token to a plain
+    /// `http://` base: such a token request fails with
+    /// [`EngineError::PlainHttpToken`] instead, and the device must serve https
+    /// first. Loopback bases (`localhost`, `127.x.x.x`, `[::1]`) are exempt —
+    /// nothing on the wire leaves the machine.
     pub fn with_dialect(mut self, dialect: Dialect) -> Self {
         self.dialect = dialect;
         self.paths = Arc::default();
+        self.token = Arc::new(GuardedTokens {
+            inner: self.token.inner.clone(),
+            server_url: self.server_url.clone(),
+            v1: dialect_is_v1(dialect),
+        });
         self
     }
 
@@ -1244,12 +1263,7 @@ impl FlashEngine {
 
     /// Whether the engine speaks `/v1` — from the dialect, without discovery.
     fn is_v1(&self) -> bool {
-        match self.dialect {
-            #[cfg(feature = "dialect-v1")]
-            Dialect::V1 => true,
-            #[allow(unreachable_patterns)]
-            _ => false,
-        }
+        dialect_is_v1(self.dialect)
     }
 
     /// Read a component's `reset_kind` from the stable `x-ota-update-mode`
@@ -1310,6 +1324,8 @@ impl FlashEngine {
         loop {
             match self.token.token(component_id).await {
                 Ok(token) => return Ok(token),
+                // A config error, not the reboot window: no retry.
+                Err(e @ EngineError::PlainHttpToken { .. }) => return Err(e),
                 Err(e) => {
                     if tokio::time::Instant::now() >= deadline {
                         return Err(e);
@@ -1377,6 +1393,60 @@ impl FlashEngine {
             .await
             .cloned()
     }
+}
+
+/// Whether `dialect` is the `/v1` tree.
+fn dialect_is_v1(dialect: Dialect) -> bool {
+    match dialect {
+        #[cfg(feature = "dialect-v1")]
+        Dialect::V1 => true,
+        #[allow(unreachable_patterns)]
+        _ => false,
+    }
+}
+
+/// The engine's one token choke point: the caller's source, refusing a
+/// non-empty token on `/v1` while the current base is plain http to a
+/// non-loopback host (see [`FlashEngine::with_dialect`]). Shares the engine's
+/// `server_url`, so a base re-resolved to https is seen at once.
+struct GuardedTokens {
+    inner: Arc<dyn TokenSource>,
+    server_url: Arc<RwLock<String>>,
+    v1: bool,
+}
+
+#[async_trait::async_trait]
+impl TokenSource for GuardedTokens {
+    async fn token(&self, component_id: &str) -> Result<String, EngineError> {
+        let token = self.inner.token(component_id).await?;
+        if token.is_empty() || !self.v1 {
+            return Ok(token);
+        }
+        let base = self.server_url.read().unwrap().clone();
+        if is_plain_http_off_host(&base) {
+            return Err(EngineError::PlainHttpToken { base });
+        }
+        Ok(token)
+    }
+}
+
+/// `base` is `http://` to a host other than loopback. An unparseable base is
+/// left to the client, which rejects it.
+fn is_plain_http_off_host(base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    // The parser lowercases the host and brackets an IPv6 literal.
+    let host = url.host_str().unwrap_or_default();
+    let ip = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = host == "localhost"
+        || ip
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    !loopback
 }
 
 /// Drain a JoinSet of `(component_id, Result)` tuples, updating each
@@ -1498,5 +1568,105 @@ mod tests {
         let eng = engine_with(Arc::new(AlwaysFail));
         let err = eng.token_through_reboot("vm1", 10).await.unwrap_err();
         assert!(matches!(err, EngineError::Internal(_)), "got: {err:?}");
+    }
+
+    fn engine_at(base: &str, token: Arc<dyn TokenSource>, dialect: Dialect) -> FlashEngine {
+        FlashEngine::new(
+            base,
+            token,
+            Vec::new(),
+            EngineTimeouts::default(),
+            false,
+            None,
+        )
+        .with_dialect(dialect)
+    }
+
+    fn static_token() -> Arc<dyn TokenSource> {
+        Arc::new(crate::types::StaticToken("x".into()))
+    }
+
+    // On /v1 a bearer token never goes to a plain-http remote base: the token
+    // request fails, so no client (and no request) is ever built carrying it.
+    #[cfg(feature = "dialect-v1")]
+    #[tokio::test]
+    async fn v1_refuses_token_over_plain_http_to_remote_host() {
+        let eng = engine_at("http://192.0.2.1:4000", static_token(), Dialect::V1);
+        let err = eng.token.token("vm1").await.unwrap_err();
+        assert!(
+            matches!(&err, EngineError::PlainHttpToken { base } if base == "http://192.0.2.1:4000"),
+            "got: {err:?}"
+        );
+        let err = eng.unresolved_client("vm1").await.err().unwrap();
+        assert!(
+            matches!(err, EngineError::PlainHttpToken { .. }),
+            "got: {err:?}"
+        );
+    }
+
+    #[cfg(feature = "dialect-legacy")]
+    #[tokio::test]
+    async fn legacy_sends_token_over_plain_http() {
+        let eng = engine_at("http://192.0.2.1:4000", static_token(), Dialect::Legacy);
+        assert_eq!(eng.token.token("vm1").await.unwrap(), "x");
+    }
+
+    #[cfg(feature = "dialect-v1")]
+    #[tokio::test]
+    async fn v1_sends_token_over_plain_http_to_loopback() {
+        for base in [
+            "http://127.0.0.1:4000",
+            "http://127.1.2.3:4000",
+            "http://localhost:4000",
+            "http://LOCALHOST:4000",
+            "http://[::1]:4000",
+        ] {
+            let eng = engine_at(base, static_token(), Dialect::V1);
+            assert_eq!(eng.token.token("vm1").await.unwrap(), "x", "base {base}");
+        }
+    }
+
+    #[cfg(feature = "dialect-v1")]
+    #[tokio::test]
+    async fn v1_sends_token_over_https() {
+        let eng = engine_at("https://192.0.2.1", static_token(), Dialect::V1);
+        assert_eq!(eng.token.token("vm1").await.unwrap(), "x");
+    }
+
+    #[cfg(feature = "dialect-v1")]
+    #[tokio::test]
+    async fn v1_plain_http_without_auth_is_not_refused() {
+        let eng = engine_at(
+            "http://192.0.2.1:4000",
+            Arc::new(crate::types::NoAuth),
+            Dialect::V1,
+        );
+        assert_eq!(eng.token.token("vm1").await.unwrap(), "");
+    }
+
+    // The guard reads the engine's shared base: once a restart moves the device
+    // to https (the resolver answer written to `server_url`), the same engine
+    // hands the token out.
+    #[cfg(feature = "dialect-v1")]
+    #[tokio::test]
+    async fn v1_refusal_lifts_when_base_moves_to_https() {
+        let eng = engine_at("http://192.0.2.1:4000", static_token(), Dialect::V1);
+        assert!(eng.token.token("vm1").await.is_err());
+        *eng.server_url.write().unwrap() = "https://192.0.2.1:4443".into();
+        assert_eq!(eng.token.token("vm1").await.unwrap(), "x");
+    }
+
+    // The refusal is a configuration error, not the reboot window: no retry.
+    #[cfg(feature = "dialect-v1")]
+    #[tokio::test(start_paused = true)]
+    async fn token_through_reboot_refuses_plain_http_at_once() {
+        let eng = engine_at("http://192.0.2.1:4000", static_token(), Dialect::V1);
+        let start = tokio::time::Instant::now();
+        let err = eng.token_through_reboot("vm1", 300).await.unwrap_err();
+        assert!(
+            matches!(err, EngineError::PlainHttpToken { .. }),
+            "got: {err:?}"
+        );
+        assert_eq!(tokio::time::Instant::now(), start, "must not wait");
     }
 }

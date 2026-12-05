@@ -49,6 +49,7 @@ impl From<sumo_sovd_flash_engine::EngineError> for OrchestratorError {
             E::CampaignAborted { step, reason } => {
                 OrchestratorError::Internal(format!("campaign aborted at step {step}: {reason}"))
             }
+            e @ E::PlainHttpToken { .. } => OrchestratorError::Internal(e.to_string()),
             E::Internal(m) => OrchestratorError::Internal(m),
         }
     }
