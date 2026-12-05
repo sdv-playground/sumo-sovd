@@ -31,6 +31,14 @@ pub enum EngineError {
     #[error("campaign aborted at step {step}: {reason}")]
     CampaignAborted { step: usize, reason: String },
 
+    /// A non-empty bearer token was asked for on `/v1` while the device base is
+    /// plain http to a non-loopback host — see
+    /// [`FlashEngine::with_dialect`](crate::FlashEngine::with_dialect).
+    #[error(
+        "refusing to send a bearer token over plain HTTP on /v1 ({base}) — the device must serve https before it is given a token"
+    )]
+    PlainHttpToken { base: String },
+
     #[error("{0}")]
     Internal(String),
 }
