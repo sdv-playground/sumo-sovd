@@ -48,6 +48,9 @@ struct TestBackend {
     /// Heartbeat boot_id surfaced in `/status`; `ecu_reset` bumps it to simulate
     /// a fresh guest lifetime (the reboot the orchestrator witnesses).
     boot_id: AtomicU32,
+    /// Whether `/status` carries that heartbeat `boot_id` at all — a component
+    /// with no lifetime id of its own (a key store reloading in place) does not.
+    heartbeat: bool,
     /// Node-wide per-boot nonce surfaced as `x-runtime.node_boot_id` — the
     /// unmissable node-reboot witness. `None` (the default) leaves it off the
     /// wire, like an MM that predates the field. SHARED across the node's
@@ -92,6 +95,7 @@ impl TestBackend {
             transfer_counter: AtomicU32::new(0),
             reset_count: AtomicU32::new(0),
             boot_id: AtomicU32::new(1),
+            heartbeat: true,
             node_boot: None,
             status: RwLock::new(EntityStatus::Ready),
             update_mode: RwLock::new(None),
@@ -130,6 +134,13 @@ impl TestBackend {
     #[cfg(feature = "dialect-legacy")]
     fn with_node_boot(mut self, node_boot: Arc<AtomicU32>) -> Self {
         self.node_boot = Some(node_boot);
+        self
+    }
+
+    /// Report no heartbeat `boot_id` on `/status` — no lifetime id of its own.
+    #[cfg(feature = "dialect-legacy")]
+    fn without_heartbeat(mut self) -> Self {
+        self.heartbeat = false;
         self
     }
 
@@ -340,10 +351,12 @@ impl DiagnosticBackend for TestBackend {
     }
     async fn read_entity_status(&self) -> BackendResult<EntityStatusBody> {
         let mut runtime = serde_json::Map::new();
-        runtime.insert(
-            "boot_id".into(),
-            serde_json::json!(self.boot_id.load(Ordering::SeqCst)),
-        );
+        if self.heartbeat {
+            runtime.insert(
+                "boot_id".into(),
+                serde_json::json!(self.boot_id.load(Ordering::SeqCst)),
+            );
+        }
         if let Some(node_boot) = &self.node_boot {
             runtime.insert(
                 "node_boot_id".into(),
@@ -1509,6 +1522,8 @@ enum ComponentRestart {
     DropsAndGoesAway,
     /// Answers the restart and stays up, but nothing restarts.
     AnswersAndStaysUp,
+    /// As `AnswersAndStaysUp`, but `/status` answers 500 until the restart.
+    StatusFailsUntilRestart,
 }
 
 /// Serve the real sovd-api, playing the component restart per `restart`. The
@@ -1528,9 +1543,19 @@ async fn serve_component_restart(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let restarted = restarted_l.clone();
                 async move {
-                    let goes_away = !matches!(restart, ComponentRestart::AnswersAndStaysUp);
+                    let goes_away = matches!(
+                        restart,
+                        ComponentRestart::AnswersThenGoesAway | ComponentRestart::DropsAndGoesAway
+                    );
                     if goes_away && restarted.load(Ordering::SeqCst) {
                         panic!("simulated server process restart: connection dropped");
+                    }
+                    if matches!(restart, ComponentRestart::StatusFailsUntilRestart)
+                        && !restarted.load(Ordering::SeqCst)
+                        && req.method() == axum::http::Method::GET
+                        && req.uri().path().ends_with("/status")
+                    {
+                        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     }
                     if req.method() == axum::http::Method::PUT
                         && req.uri().path().starts_with("/vehicle/v1/components/")
@@ -1694,6 +1719,105 @@ async fn component_restart_with_the_server_never_down_is_not_witnessed() {
         "got {err:?}"
     );
     assert_eq!(eng.server_url(), url_a);
+}
+
+/// A committed singleshot `hsm` declaring `local`, served alone with the
+/// component restart played per `restart`. `backend` shapes its `/status`.
+#[cfg(feature = "dialect-legacy")]
+async fn local_restart_of(
+    backend: TestBackend,
+    restart: ComponentRestart,
+    local_reset_secs: u64,
+) -> (Result<(), EngineError>, std::time::Duration) {
+    let hsm = Arc::new(backend);
+    hsm.set_update_mode(false, "local");
+    let mut b: HashMap<String, Arc<dyn DiagnosticBackend>> = HashMap::new();
+    b.insert("hsm".into(), hsm);
+    let (url, _restarted, _h) = serve_component_restart(b, restart).await;
+    let eng = engine_with_local_reset_budget(&url, local_reset_secs);
+    let mut ecus = vec![committed_singleshot("hsm", UpdateType::Firmware)];
+    let started = std::time::Instant::now();
+    let result = eng.reset_all(&mut ecus).await;
+    (result, started.elapsed())
+}
+
+#[cfg(feature = "dialect-legacy")]
+#[tokio::test]
+async fn component_without_a_lifetime_id_is_proven_by_ready_after_an_answered_restart() {
+    // A key store reloads in place: the server stays up, the node boot id is
+    // kept, and its status carries no boot id. Restart answered, then `ready`,
+    // is the proof — not the local-reset budget running out.
+    let (result, elapsed) = local_restart_of(
+        TestBackend::new("hsm").without_heartbeat(),
+        ComponentRestart::AnswersAndStaysUp,
+        30,
+    )
+    .await;
+
+    result.expect("an answered restart and `ready` prove the restart");
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "waited {elapsed:?}"
+    );
+}
+
+#[cfg(feature = "dialect-legacy")]
+#[tokio::test]
+async fn component_without_a_lifetime_id_never_ready_times_out_naming_it() {
+    let (result, _) = local_restart_of(
+        TestBackend::new("hsm")
+            .without_heartbeat()
+            .with_status(EntityStatus::NotReady),
+        ComponentRestart::AnswersAndStaysUp,
+        3,
+    )
+    .await;
+
+    assert!(
+        matches!(result, Err(EngineError::Timeout { ref operation, .. }) if operation
+            == "no restart witness: restart accepted, component never reported ready"),
+        "got {result:?}"
+    );
+}
+
+#[cfg(feature = "dialect-legacy")]
+#[tokio::test]
+async fn component_with_a_lifetime_id_is_not_proven_by_ready() {
+    // A guest's heartbeat boot id must rotate: `ready` from the pre-restart
+    // instance proves nothing.
+    let (result, _) = local_restart_of(
+        TestBackend::new("hsm"),
+        ComponentRestart::AnswersAndStaysUp,
+        3,
+    )
+    .await;
+
+    assert!(
+        matches!(result, Err(EngineError::Timeout { ref operation, .. }) if operation
+            == "no reboot witness: boot id(s) captured but never rotated and no down→up \
+                transition observed"),
+        "got {result:?}"
+    );
+}
+
+#[cfg(feature = "dialect-legacy")]
+#[tokio::test]
+async fn unreadable_status_before_the_restart_is_not_proven_by_ready() {
+    // Status unknown before the restart: nothing says the component has no
+    // lifetime id, so `ready` is no proof and the reboot witness alone decides.
+    let (result, _) = local_restart_of(
+        TestBackend::new("hsm").without_heartbeat(),
+        ComponentRestart::StatusFailsUntilRestart,
+        3,
+    )
+    .await;
+
+    assert!(
+        matches!(result, Err(EngineError::Timeout { ref operation, .. }) if operation
+            == "no reboot witness: node_boot_id absent on the wire and no down→up \
+                transition observed"),
+        "got {result:?}"
+    );
 }
 
 #[cfg(feature = "dialect-legacy")]
