@@ -616,8 +616,9 @@ impl FlashEngine {
             // ready lifetime) rather than trigger + a bare reachability ping: the
             // ping returns on the still-alive pre-restart instance, letting the
             // next step race a not-yet-restarted component (same class of bug as
-            // the node path above). restart_and_verify waits for the reboot to be
-            // WITNESSED before we proceed.
+            // the node path above). restart_and_verify waits for the restart to be
+            // WITNESSED before we proceed; a component with no lifetime id of its
+            // own is proven by `ready` after the answered restart.
             let outcome = ecu::restart_and_verify(
                 &self.server_url(),
                 &paths,

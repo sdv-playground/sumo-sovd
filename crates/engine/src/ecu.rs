@@ -876,13 +876,49 @@ pub async fn read_boot_id(
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Option<u32> {
-    let client = status_client(server_url, paths, token, insecure, ca_cert_pem).ok()?;
+    match read_lifetime(
+        server_url,
+        paths,
+        component_id,
+        token,
+        insecure,
+        ca_cert_pem,
+    )
+    .await
+    {
+        Lifetime::BootId(v) => Some(v),
+        Lifetime::NoBootId | Lifetime::Unknown => None,
+    }
+}
+
+/// What a component's `/status` says about its own lifetime — [`read_boot_id`]
+/// with "readable, but no heartbeat `boot_id`" kept apart from "unreadable".
+enum Lifetime {
+    /// The heartbeat `boot_id` — a baseline a fresh lifetime rotates.
+    BootId(u32),
+    /// `/status` answered without one: the component has no lifetime id.
+    NoBootId,
+    /// `/status` could not be read: nothing is known.
+    Unknown,
+}
+
+async fn read_lifetime(
+    server_url: &str,
+    paths: &Paths,
+    component_id: &str,
+    token: &str,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Lifetime {
+    let Ok(client) = status_client(server_url, paths, token, insecure, ca_cert_pem) else {
+        return Lifetime::Unknown;
+    };
     // (ii) `/status` unreadable → no heartbeat baseline. Stay quiet: the
     // connect-level down→up witness in `wait_activated` (which classifies its own
     // read errors) covers the reboot signal; here it is simply "no baseline".
     let body = match client.read_status(component_id).await {
         Ok(b) => b,
-        Err(_) => return None,
+        Err(_) => return Lifetime::Unknown,
     };
     // (i) `/status` readable but no heartbeat `boot_id`. Absence is *legitimate*
     // for non-heartbeat components (e.g. host-os), so this is a debug trace, not a
@@ -894,10 +930,10 @@ pub async fn read_boot_id(
         .and_then(|r| r.get("boot_id"))
         .and_then(|v| v.as_u64())
     {
-        Some(v) => Some(v as u32),
+        Some(v) => Lifetime::BootId(v as u32),
         None => {
             debug!(component = %component_id, "x-runtime.boot_id absent — no heartbeat (or wire mismatch)");
-            None
+            Lifetime::NoBootId
         }
     }
 }
@@ -1101,6 +1137,41 @@ pub async fn wait_activated(
     kind: WitnessKind,
     rebase: Option<(&dyn BaseResolver, &RwLock<String>)>,
 ) -> Result<(), EngineError> {
+    wait_witnessed(
+        server_url,
+        paths,
+        component_id,
+        baseline,
+        node_baseline,
+        timeout_secs,
+        token,
+        insecure,
+        ca_cert_pem,
+        kind,
+        false,
+        rebase,
+    )
+    .await
+}
+
+/// [`wait_activated`], plus: with `ready_proves`, a `ready` read is itself the
+/// pass. Only for a component restart the server answered, of a component with
+/// no lifetime id of its own (see [`restart_and_verify`]).
+#[allow(clippy::too_many_arguments)]
+async fn wait_witnessed(
+    server_url: &str,
+    paths: &Paths,
+    component_id: &str,
+    baseline: Option<u32>,
+    node_baseline: Option<String>,
+    timeout_secs: u64,
+    token: &str,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+    kind: WitnessKind,
+    ready_proves: bool,
+    rebase: Option<(&dyn BaseResolver, &RwLock<String>)>,
+) -> Result<(), EngineError> {
     let mut client = status_client(server_url, paths, token, insecure, ca_cert_pem)?;
     let mut current_url = server_url.to_string();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
@@ -1132,6 +1203,15 @@ pub async fn wait_activated(
                     saw_down,
                     kind,
                 ) {
+                    // The answered restart of a component without a lifetime id
+                    // is proven by the component reporting `ready` (§7.19).
+                    Witness::NotYet if ready_proves && ready => {
+                        info!(
+                            component = %component_id,
+                            "restart accepted and component reports ready — no lifetime id to rotate"
+                        );
+                        return Ok(());
+                    }
                     Witness::NotYet => {}
                     // Name the down→up pass (and the base move, if any): it is the
                     // only witness when a restart took the server process with it
@@ -1183,9 +1263,14 @@ pub async fn wait_activated(
                 WitnessKind::RebootOnly => node_baseline.is_some(),
                 WitnessKind::RebootAndReady => node_baseline.is_some() || baseline.is_some(),
             };
+            let operation = if ready_proves {
+                "no restart witness: restart accepted, component never reported ready".to_string()
+            } else {
+                witness_timeout_reason(had_boot_baseline, saw_down, kind)
+            };
             return Err(EngineError::Timeout {
                 component: component_id.to_string(),
-                operation: witness_timeout_reason(had_boot_baseline, saw_down, kind),
+                operation,
             });
         }
     }
@@ -1197,6 +1282,13 @@ pub async fn wait_activated(
 /// coalesced node reboot. A server that restarts its whole process on the
 /// component restart is witnessed by the observed down→up, and `rebase` follows
 /// it to a new base exactly as on the node path (see [`wait_activated`]).
+///
+/// A component whose readable `/status` carries no lifetime id of its own (no
+/// heartbeat `boot_id`) has nothing to rotate: when the server ANSWERED its
+/// restart with success, the component then reporting `ready` is the proof
+/// (ISO 17978-3 §7.19: `PUT status/restart`, then read `status`). An unreadable
+/// pre-restart `/status` or a restart call cut at the connect level keeps the
+/// reboot witness alone.
 #[allow(clippy::too_many_arguments)]
 pub async fn restart_and_verify(
     server_url: &str,
@@ -1209,7 +1301,7 @@ pub async fn restart_and_verify(
     ca_cert_pem: Option<&[u8]>,
     rebase: Option<(&dyn BaseResolver, &RwLock<String>)>,
 ) -> Result<(), EngineError> {
-    let baseline = read_boot_id(
+    let lifetime = read_lifetime(
         server_url,
         paths,
         component_id,
@@ -1218,7 +1310,7 @@ pub async fn restart_and_verify(
         ca_cert_pem,
     )
     .await;
-    trigger_local_restart(
+    let answered = trigger_local_restart(
         server_url,
         paths,
         component_id,
@@ -1228,20 +1320,26 @@ pub async fn restart_and_verify(
         ca_cert_pem,
     )
     .await?;
-    wait_activated(
+    let (baseline, ready_proves) = match lifetime {
+        Lifetime::BootId(v) => (Some(v), false),
+        Lifetime::NoBootId => (None, answered),
+        Lifetime::Unknown => (None, false),
+    };
+    wait_witnessed(
         server_url,
         paths,
         component_id,
         baseline,
         // Local per-component restart (not a node reboot) — the node_boot_id
-        // doesn't change, so no node witness here; the heartbeat/down witness
-        // applies as before.
+        // doesn't change, so no node witness here: the heartbeat boot_id, the
+        // down→up, or (no lifetime id, restart answered) `ready` proves it.
         None,
         timeout_secs,
         token,
         insecure,
         ca_cert_pem,
         WitnessKind::RebootAndReady,
+        ready_proves,
         rebase,
     )
     .await
@@ -1817,7 +1915,8 @@ pub async fn rollback_node_trials(
 /// (used for `ResetKind::Local`). Does NOT wait for activation. A call that dies
 /// at the connect level (the restart took the server down before the response
 /// flushed) is the restart happening, as on the node path: the caller's witness
-/// wait stays the arbiter.
+/// wait stays the arbiter. `Ok(true)`: the server answered the restart with
+/// success; `Ok(false)`: the call died at the connect level.
 pub async fn trigger_local_restart(
     server_url: &str,
     paths: &Paths,
@@ -1826,7 +1925,7 @@ pub async fn trigger_local_restart(
     token: &str,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
-) -> Result<(), EngineError> {
+) -> Result<bool, EngineError> {
     let flash_client = build_flash_client(
         server_url,
         paths,
@@ -1838,7 +1937,7 @@ pub async fn trigger_local_restart(
     )?;
     info!(component = %component_id, "resetting ECU");
     match flash_client.ecu_reset("hard").await {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(true),
         Err(FlashError::Http(e)) => {
             info!(
                 component = %component_id,
@@ -1846,7 +1945,7 @@ pub async fn trigger_local_restart(
                 "restart request did not return — server likely restarted mid-request; \
                  verifying via the restart witness"
             );
-            Ok(())
+            Ok(false)
         }
         Err(e) => Err(EngineError::FlashFailed {
             component: component_id.to_string(),
