@@ -3685,6 +3685,11 @@ struct V1Device {
     /// Refuse the first update open of each of these "in trial mode", with
     /// `x-update-state` reporting them in trial.
     in_trial: &'static [&'static str],
+    /// The `x-update-state` data (JSON) once a node rollback was accepted, until
+    /// the node restarts (then `Idle`); `None` keeps the state as it is.
+    after_rollback: Option<&'static str>,
+    /// Serve no `x-update-state` at all (404), like a device without one.
+    no_update_state: bool,
 }
 
 /// A node verdict operation: delivers `verdict` to every member's waiting update
@@ -3771,15 +3776,24 @@ async fn serve_v1_device(
                 "rolled_back",
             ),
         );
-    if !dev.in_trial.is_empty() {
-        let body = serde_json::json!({
-            "id": "x-update-state",
-            "data": { "phase": "Trial", "components": dev.in_trial },
-        });
-        routes = routes.route(
-            "/v1/data/x-update-state",
-            axum::routing::get(move || async move { axum::Json(body) }),
-        );
+    let idle = serde_json::json!({ "phase": "Idle", "components": [] });
+    let update_state = Arc::new(RwLock::new(if dev.in_trial.is_empty() {
+        idle.clone()
+    } else {
+        serde_json::json!({ "phase": "Trial", "components": dev.in_trial })
+    }));
+    let update_state_r = update_state.clone();
+    if !dev.no_update_state {
+        routes =
+            routes.route(
+                "/v1/data/x-update-state",
+                axum::routing::get(move || {
+                    let data = update_state_r.read().clone();
+                    async move {
+                        axum::Json(serde_json::json!({ "id": "x-update-state", "data": data }))
+                    }
+                }),
+            );
     }
     let log = Arc::new(RwLock::new(Vec::<String>::new()));
     let refused = Arc::new(RwLock::new(Vec::<String>::new()));
@@ -3790,10 +3804,26 @@ async fn serve_v1_device(
         .layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let (log, refused, armed) = (log_l.clone(), refused.clone(), armed.clone());
+                let (update_state, idle) = (update_state.clone(), idle.clone());
                 async move {
                     let method = req.method().clone();
                     let path = req.uri().path().to_string();
                     log.write().push(format!("{method} {path}"));
+                    // The node update state follows the node: a rollback leaves
+                    // `after_rollback`, the next boot is Idle.
+                    if method == axum::http::Method::PUT && path == "/v1/status/restart" {
+                        *update_state.write() = idle;
+                    } else if let (true, Some(after)) = (
+                        method == axum::http::Method::POST
+                            && path == "/v1/operations/x-update-rollback/executions",
+                        dev.after_rollback,
+                    ) {
+                        let resp = next.run(req).await;
+                        if resp.status().is_success() {
+                            *update_state.write() = serde_json::from_str(after).unwrap();
+                        }
+                        return resp;
+                    }
                     let refuse = dev
                         .in_trial
                         .iter()
@@ -4107,6 +4137,217 @@ async fn v1_trial_recovery_of_an_update_member_is_the_node_rollback() {
     assert_eq!(
         verdicts_sent(&log),
         ["POST /v1/operations/x-update-rollback/executions"]
+    );
+}
+
+// --- the node restart a rollback owes ----------------------------------------
+
+/// The node rolled back `vm1` and `vm2` and owes a restart until it boots again.
+#[cfg(feature = "dialect-v1")]
+const OWES_ROLLBACK_RESTART: &str =
+    r#"{"phase":"RebootPending","reboot_reason":"rollback","components":["vm1","vm2"]}"#;
+
+/// Stage `vm1` and `vm2` as one node transaction on a `/v1` device whose
+/// `x-update-state` reads `after_rollback` once the node rollback is in (`None`:
+/// a device that serves no `x-update-state`), both
+/// activated (in trial); the engine, the statuses, the members and the request
+/// log, cleared after staging.
+#[cfg(feature = "dialect-v1")]
+async fn in_trial_on_v1(
+    after_rollback: Option<&'static str>,
+) -> (
+    FlashEngine,
+    Vec<EcuStatus>,
+    [Arc<TestBackend>; 2],
+    Arc<RwLock<Vec<String>>>,
+) {
+    let members = [node_member("vm1"), node_member("vm2")];
+    let dev = V1Device {
+        members: &["vm1", "vm2"],
+        after_rollback,
+        no_update_state: after_rollback.is_none(),
+        ..Default::default()
+    };
+    let (url, log) = serve_v1_device(backends_of(&members), dev).await;
+    let eng = engine(&url).with_dialect(Dialect::V1);
+    let mut ecus = eng
+        .stage_all(&plan(&[("vm1", &[0x01]), ("vm2", &[0x02])]))
+        .await
+        .unwrap();
+    for e in &mut ecus {
+        e.state = EcuState::Activated;
+    }
+    for b in &members {
+        *b.flash_state.write() = FlashState::Activated;
+    }
+    log.write().clear();
+    (eng, ecus, members, log)
+}
+
+/// Roll the step back with `rollback_all`: one node rollback, the members read
+/// `RolledBack`; the request log.
+#[cfg(feature = "dialect-v1")]
+async fn rolled_back_on_v1(
+    after_rollback: Option<&'static str>,
+    restart: bool,
+) -> (FlashEngine, [Arc<TestBackend>; 2], Arc<RwLock<Vec<String>>>) {
+    let (eng, mut ecus, members, log) = in_trial_on_v1(after_rollback).await;
+    let eng = eng.with_rollback_restart(restart);
+    eng.rollback_all(&mut ecus).await.unwrap();
+    assert_eq!(
+        verdicts_sent(&log),
+        ["POST /v1/operations/x-update-rollback/executions"]
+    );
+    assert!(
+        ecus.iter().all(|e| e.state == EcuState::RolledBack),
+        "{ecus:?}"
+    );
+    (eng, members, log)
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_rollback_owing_a_restart_restarts_the_node_once() {
+    // The node says the rollback owes a restart: the engine restarts the node
+    // once and returns after the new boot.
+    let (eng, members, log) = rolled_back_on_v1(Some(OWES_ROLLBACK_RESTART), true).await;
+    assert_eq!(logged(&log, "/status/restart"), ["PUT /v1/status/restart"]);
+    assert!(members.iter().all(|b| b.reset_count() == 1));
+    assert!(!eng.rollback_restart_owed().await.unwrap());
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_rollback_restart_left_to_the_caller_reads_as_owed() {
+    let (eng, members, log) = rolled_back_on_v1(Some(OWES_ROLLBACK_RESTART), false).await;
+    assert!(logged(&log, "/status/restart").is_empty(), "{log:?}");
+    assert!(members.iter().all(|b| b.reset_count() == 0));
+    assert!(eng.rollback_restart_owed().await.unwrap());
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_rollback_owing_no_restart_restarts_nothing() {
+    let (eng, _, log) = rolled_back_on_v1(Some(r#"{"phase":"Idle","components":[]}"#), true).await;
+    assert!(logged(&log, "/status/restart").is_empty(), "{log:?}");
+    assert_eq!(
+        logged(&log, "x-update-state"),
+        ["GET /v1/data/x-update-state"]
+    );
+    assert!(!eng.rollback_restart_owed().await.unwrap());
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_restart_owed_for_an_activation_is_not_the_rollbacks() {
+    let (eng, _, log) = rolled_back_on_v1(
+        Some(r#"{"phase":"RebootPending","reboot_reason":"activation","components":["vm1"]}"#),
+        true,
+    )
+    .await;
+    assert!(logged(&log, "/status/restart").is_empty(), "{log:?}");
+    assert!(!eng.rollback_restart_owed().await.unwrap());
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_rollback_on_a_device_without_reboot_reason_restarts_nothing() {
+    // An older device states no reason: the restart is not known to be the
+    // rollback's, so none is sent.
+    let (eng, _, log) = rolled_back_on_v1(
+        Some(r#"{"phase":"RebootPending","components":["vm1","vm2"]}"#),
+        true,
+    )
+    .await;
+    assert!(logged(&log, "/status/restart").is_empty(), "{log:?}");
+    assert_eq!(
+        logged(&log, "x-update-state"),
+        ["GET /v1/data/x-update-state"]
+    );
+    assert!(!eng.rollback_restart_owed().await.unwrap());
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_rollback_on_a_device_without_the_update_state_restarts_nothing() {
+    // The device serves no `x-update-state` (404): it owes no restart.
+    let (eng, _, log) = rolled_back_on_v1(None, true).await;
+    assert!(logged(&log, "/status/restart").is_empty(), "{log:?}");
+    assert_eq!(
+        logged(&log, "x-update-state"),
+        ["GET /v1/data/x-update-state"]
+    );
+    assert!(!eng.rollback_restart_owed().await.unwrap());
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_rollback_owing_a_restart_without_a_member_fails_at_once() {
+    // A restart is owed but no member names a witness: the engine says the
+    // rollback was done and does not wait on nothing.
+    let (eng, mut ecus, _, log) = in_trial_on_v1(Some(
+        r#"{"phase":"RebootPending","reboot_reason":"rollback","components":[]}"#,
+    ))
+    .await;
+    let err = eng.rollback_all(&mut ecus).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "flash failed for node: rolled back; restart owed but the update state names no member"
+    );
+    assert!(
+        ecus.iter().all(|e| e.state == EcuState::RolledBack),
+        "{ecus:?}"
+    );
+    assert!(logged(&log, "/status/restart").is_empty(), "{log:?}");
+}
+
+#[cfg(feature = "dialect-v1")]
+#[tokio::test]
+async fn v1_node_rollback_without_a_list_restarts_the_node_witnessed_by_the_state() {
+    // `rollback_node_trials` knows no component: the witness is the first member
+    // the update state names (vm2 here).
+    let (eng, _, members, log) = in_trial_on_v1(Some(
+        r#"{"phase":"RebootPending","reboot_reason":"rollback","components":["vm2","vm1"]}"#,
+    ))
+    .await;
+    eng.rollback_node_trials().await.unwrap();
+    assert_eq!(
+        verdicts_sent(&log),
+        ["POST /v1/operations/x-update-rollback/executions"]
+    );
+    assert_eq!(logged(&log, "/status/restart"), ["PUT /v1/status/restart"]);
+    assert!(members.iter().all(|b| b.reset_count() == 1));
+    assert!(!logged(&log, "GET /v1/components/vm2/status").is_empty());
+    assert!(logged(&log, "GET /v1/components/vm1/status").is_empty());
+}
+
+#[cfg(feature = "dialect-legacy")]
+#[tokio::test]
+async fn legacy_rollback_reads_no_update_state_and_restarts_nothing() {
+    // The legacy tree has no restart a rollback owes: neither the node rollback
+    // of `rollback_all` nor `rollback_node_trials` reads the update state or
+    // restarts anything.
+    let (url, log) = serve_logged(
+        vm1_backend(),
+        false,
+        verdict_routes(&[("/vehicle/v1/operations/x-update-rollback/executions", None)]),
+        false,
+        None,
+    )
+    .await;
+    let eng = force_reset_engine(url).with_dialect(Dialect::Legacy);
+    let mut ecus = activated_vm1();
+    eng.rollback_all(&mut ecus).await.unwrap();
+    assert_eq!(ecus[0].state, EcuState::RolledBack);
+    eng.rollback_node_trials().await.unwrap();
+    assert!(!eng.rollback_restart_owed().await.unwrap());
+
+    assert_eq!(
+        *log.read(),
+        [
+            "POST /vehicle/v1/operations/x-update-rollback/executions",
+            "POST /vehicle/v1/operations/x-update-rollback/executions"
+        ]
     );
 }
 

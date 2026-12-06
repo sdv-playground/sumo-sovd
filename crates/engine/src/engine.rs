@@ -74,6 +74,9 @@ pub struct FlashEngine {
     /// onboard orchestrator never reboots a moving vehicle; activation waits for
     /// the next power cycle.
     force_ecu_reset: bool,
+    /// Restart the node after a node rollback that leaves it owing a restart —
+    /// see [`with_rollback_restart`](Self::with_rollback_restart).
+    rollback_restart: bool,
     /// The SOVD tree the engine speaks — see [`with_dialect`](Self::with_dialect).
     dialect: Dialect,
     /// The device's path map for `dialect`, resolved once on the first device
@@ -106,6 +109,7 @@ impl FlashEngine {
             insecure,
             ca_cert_pem,
             force_ecu_reset: false,
+            rollback_restart: true,
             dialect,
             paths: Arc::default(),
         }
@@ -138,6 +142,16 @@ impl FlashEngine {
     /// its declared reset_kind — see [`force_ecu_reset`](Self::force_ecu_reset).
     pub fn with_force_ecu_reset(mut self, force: bool) -> Self {
         self.force_ecu_reset = force;
+        self
+    }
+
+    /// After a node rollback that leaves the node owing a restart (the
+    /// rolled-back members keep running until the node boots again), the engine
+    /// restarts the node once and waits for the new boot; the default. `false`
+    /// leaves the restart to the caller, who reads it as owed via
+    /// [`rollback_restart_owed`](Self::rollback_restart_owed).
+    pub fn with_rollback_restart(mut self, restart: bool) -> Self {
+        self.rollback_restart = restart;
         self
     }
 
@@ -693,21 +707,7 @@ impl FlashEngine {
             }
         }
         for (gateway_id, comps) in ss_by_ecu {
-            let restart_key = gateway_id.as_deref().unwrap_or("");
             info!(gateway = ?gateway_id, components = ?comps, "rebooting node for committed singleshot (RequiresEcuReset) — new firmware and/or removals");
-            // Witness the reboot, don't just ping. `system_restart` is async — it
-            // returns 202 while the OLD node manager is still up, and the actual
-            // restart fires seconds later (esp. behind the reboot_host VM/loopback
-            // teardown). A bare reachability ping (`wait_reachable`) returns on that
-            // still-alive old instance, so the campaign races into the NEXT step,
-            // opens a /updates session, and the delayed restart then wipes the
-            // in-memory session → `prepare` 404 (reliably, on high-latency links).
-            // So: capture the node per-boot nonce BEFORE the restart, then wait for
-            // it to CHANGE (+ status ready, per the witness kind below) via
-            // wait_activated — the same reboot-witnessed converge the banked/trial
-            // path uses. The next step only starts once the node is genuinely back
-            // on a fresh boot.
-            //
             // Witness SELECTION (node_boot_id is node-wide, so any component of
             // the group can carry it): prefer a NON-Removal one — its readiness
             // proves more than the reboot alone. A Removal (disable) component was
@@ -724,77 +724,9 @@ impl FlashEngine {
                     ecu::WitnessKind::RebootOnly,
                 ),
             };
-            let witness_token = self.token.token(&witness).await.unwrap_or_default();
-            // Capture BOTH baselines before the restart (mirror the banked path):
-            // the node per-boot nonce (the unmissable no-heartbeat witness) AND the
-            // witness component's heartbeat boot_id if it has one. With the
-            // fail-closed `wait_activated`, hard-coding `None` here would leave the
-            // reboot unwitnessed unless node_boot_id/down→up fired — so pass the
-            // heartbeat baseline too and require a REAL witness.
-            let hb_baseline = ecu::read_boot_id(
-                &self.server_url(),
-                &paths,
-                &witness,
-                &witness_token,
-                self.insecure,
-                self.ca_cert_pem.as_deref(),
-            )
-            .await;
-            let node_baseline = ecu::read_node_boot_id(
-                &self.server_url(),
-                &paths,
-                &witness,
-                &witness_token,
-                self.insecure,
-                self.ca_cert_pem.as_deref(),
-            )
-            .await;
-            let restart = match self.sovd_client(restart_key).await {
-                Ok(client) => match client.system_restart(gateway_id.as_deref(), "hard").await {
-                    Ok(()) => Ok(()),
-                    // The device reboots kernel-direct, so when the reboot wins the
-                    // race the connection dies before the response flushes. That is
-                    // the reboot HAPPENING, not a failure — carry on to the witness
-                    // poll, which stays the arbiter (a node that never comes back
-                    // rotated still fails on the activation deadline). An answer we
-                    // actually received (4xx/5xx) is a real refusal and stays fatal.
-                    Err(e) if ecu::is_connect_level(&e) => {
-                        info!(
-                            gateway = ?gateway_id,
-                            error = %e,
-                            "restart request did not return — node likely rebooted mid-request; \
-                             verifying via boot-id witness"
-                        );
-                        Ok(())
-                    }
-                    Err(e) => Err(EngineError::FlashFailed {
-                        component: comps.first().cloned().unwrap_or_default(),
-                        message: format!("ECU restart: {e}"),
-                    }),
-                },
-                Err(e) => Err(e),
-            };
-            let outcome = match restart {
-                Ok(()) => {
-                    ecu::wait_activated(
-                        &self.server_url(),
-                        &paths,
-                        &witness,
-                        hb_baseline,
-                        node_baseline,
-                        self.timeouts.ecu_reset_activation_secs,
-                        &witness_token,
-                        self.insecure,
-                        self.ca_cert_pem.as_deref(),
-                        witness_kind,
-                        self.base_resolver
-                            .as_deref()
-                            .map(|r| (r, &*self.server_url)),
-                    )
-                    .await
-                }
-                Err(e) => Err(e),
-            };
+            let outcome = self
+                .restart_node_and_wait(gateway_id.as_deref(), &witness, witness_kind)
+                .await;
             if let Err(err) = outcome {
                 for comp_id in &comps {
                     if let Some(s) = ecus.iter_mut().find(|s| &s.component_id == comp_id) {
@@ -813,6 +745,94 @@ impl FlashEngine {
         }
         info!("all ECUs reset");
         Ok(())
+    }
+
+    /// Restart the node (or `gateway_id`'s ECU) once and wait until `witness`
+    /// proves the new boot per `kind`.
+    ///
+    /// Witness the reboot, don't just ping. `system_restart` is async — it
+    /// returns 202 while the OLD node manager is still up, and the actual
+    /// restart fires seconds later (esp. behind the reboot_host VM/loopback
+    /// teardown). A bare reachability ping (`wait_reachable`) returns on that
+    /// still-alive old instance, so the campaign races into the NEXT step,
+    /// opens a /updates session, and the delayed restart then wipes the
+    /// in-memory session → `prepare` 404 (reliably, on high-latency links).
+    /// So: capture the node per-boot nonce BEFORE the restart, then wait for
+    /// it to CHANGE (+ status ready, per `kind`) via wait_activated — the same
+    /// reboot-witnessed converge the banked/trial path uses. The caller only
+    /// goes on once the node is genuinely back on a fresh boot.
+    async fn restart_node_and_wait(
+        &self,
+        gateway_id: Option<&str>,
+        witness: &str,
+        kind: ecu::WitnessKind,
+    ) -> Result<(), EngineError> {
+        let paths = self.paths().await?;
+        let witness_token = self.token.token(witness).await.unwrap_or_default();
+        // Capture BOTH baselines before the restart (mirror the banked path):
+        // the node per-boot nonce (the unmissable no-heartbeat witness) AND the
+        // witness component's heartbeat boot_id if it has one. With the
+        // fail-closed `wait_activated`, hard-coding `None` here would leave the
+        // reboot unwitnessed unless node_boot_id/down→up fired — so pass the
+        // heartbeat baseline too and require a REAL witness.
+        let hb_baseline = ecu::read_boot_id(
+            &self.server_url(),
+            &paths,
+            witness,
+            &witness_token,
+            self.insecure,
+            self.ca_cert_pem.as_deref(),
+        )
+        .await;
+        let node_baseline = ecu::read_node_boot_id(
+            &self.server_url(),
+            &paths,
+            witness,
+            &witness_token,
+            self.insecure,
+            self.ca_cert_pem.as_deref(),
+        )
+        .await;
+        let client = self.sovd_client(gateway_id.unwrap_or("")).await?;
+        match client.system_restart(gateway_id, "hard").await {
+            Ok(()) => {}
+            // The device reboots kernel-direct, so when the reboot wins the
+            // race the connection dies before the response flushes. That is
+            // the reboot HAPPENING, not a failure — carry on to the witness
+            // poll, which stays the arbiter (a node that never comes back
+            // rotated still fails on the activation deadline). An answer we
+            // actually received (4xx/5xx) is a real refusal and stays fatal.
+            Err(e) if ecu::is_connect_level(&e) => {
+                info!(
+                    gateway = ?gateway_id,
+                    error = %e,
+                    "restart request did not return — node likely rebooted mid-request; \
+                     verifying via boot-id witness"
+                );
+            }
+            Err(e) => {
+                return Err(EngineError::FlashFailed {
+                    component: witness.to_string(),
+                    message: format!("ECU restart: {e}"),
+                })
+            }
+        }
+        ecu::wait_activated(
+            &self.server_url(),
+            &paths,
+            witness,
+            hb_baseline,
+            node_baseline,
+            self.timeouts.ecu_reset_activation_secs,
+            &witness_token,
+            self.insecure,
+            self.ca_cert_pem.as_deref(),
+            kind,
+            self.base_resolver
+                .as_deref()
+                .map(|r| (r, &*self.server_url)),
+        )
+        .await
     }
 
     /// Issue the node-level **commit** verdict directly: commit every component
@@ -849,9 +869,82 @@ impl FlashEngine {
     }
 
     /// Issue the node-level **rollback** verdict directly — see
-    /// [`commit_node_trials`](Self::commit_node_trials).
+    /// [`commit_node_trials`](Self::commit_node_trials). On `/v1` a rollback that
+    /// leaves the node owing a restart is followed by that restart — see
+    /// [`with_rollback_restart`](Self::with_rollback_restart).
     pub async fn rollback_node_trials(&self) -> Result<(), EngineError> {
-        self.rollback_node_trials_for(&[]).await
+        self.rollback_node_trials_for(&[]).await?;
+        self.restart_owed_after_rollback(None).await
+    }
+
+    /// Whether the node owes a restart because of a rollback: on `/v1` the node
+    /// update state reads `RebootPending` for reason `rollback` until the node
+    /// boots again. A device that does not serve the state (404) owes none:
+    /// false. The legacy tree has no such state: false, without a request.
+    pub async fn rollback_restart_owed(&self) -> Result<bool, EngineError> {
+        if !self.is_v1() {
+            return Ok(false);
+        }
+        Ok(self
+            .node_update_state()
+            .await?
+            .is_some_and(|s| s.rollback_restart_owed()))
+    }
+
+    /// The node update state (`x-update-state`), read with the node's token;
+    /// `None` on a device that does not serve it (404), which owes no restart.
+    async fn node_update_state(&self) -> Result<Option<ecu::NodeUpdateStateProbe>, EngineError> {
+        let token = self.token.token("").await?;
+        let paths = self.paths().await?;
+        ecu::read_node_update_state_if_served(
+            &self.server_url(),
+            &paths,
+            &token,
+            self.insecure,
+            self.ca_cert_pem.as_deref(),
+        )
+        .await
+    }
+
+    /// After a successful node rollback on `/v1`: the rolled-back members keep
+    /// running until the node boots again, so when the node says it owes that
+    /// restart, restart it once and wait for the new boot (unless the caller
+    /// keeps the restart — see [`with_rollback_restart`](Self::with_rollback_restart)).
+    /// The first member the state names is the witness. An error here says the
+    /// rollback itself was done.
+    async fn restart_owed_after_rollback(
+        &self,
+        gateway_id: Option<&str>,
+    ) -> Result<(), EngineError> {
+        if !self.is_v1() {
+            return Ok(());
+        }
+        let done = |what: &str, e: EngineError| EngineError::FlashFailed {
+            component: "node".to_string(),
+            message: format!("rolled back; {what}: {e}"),
+        };
+        let state = self
+            .node_update_state()
+            .await
+            .map_err(|e| done("update state unreadable", e))?;
+        let Some(state) = state.filter(|s| s.rollback_restart_owed()) else {
+            return Ok(());
+        };
+        if !self.rollback_restart {
+            info!("rollback owes a node restart — left to the caller");
+            return Ok(());
+        }
+        // Waiting on no member would only run out the activation budget.
+        let Some(witness) = state.components.first() else {
+            return Err(EngineError::FlashFailed {
+                component: "node".to_string(),
+                message: "rolled back; restart owed but the update state names no member".into(),
+            });
+        };
+        info!(gateway = ?gateway_id, witness = %witness, "rollback owes a node restart — restarting the node");
+        self.restart_node_and_wait(gateway_id, witness, ecu::WitnessKind::RebootAndReady)
+            .await
+            .map_err(|e| done("node restart", e))
     }
 
     /// [`rollback_node_trials`](Self::rollback_node_trials) with the components the
@@ -923,7 +1016,10 @@ impl FlashEngine {
     /// Same node-reboot vs local-reset split as [`commit_all`] on the legacy
     /// tree: on `force_ecu_reset` a single node-level verdict rolls back the whole
     /// in-trial set; otherwise the per-component path releases each live task.
-    /// On `/v1` ONE node rollback, as in [`commit_all`].
+    /// On `/v1` ONE node rollback, as in [`commit_all`], followed by the node
+    /// restart the rollback owes, if any (see
+    /// [`with_rollback_restart`](Self::with_rollback_restart)); the members read
+    /// `RolledBack` before that restart, also when it fails.
     pub async fn rollback_all(&self, ecus: &mut [EcuStatus]) -> Result<(), EngineError> {
         let to_rollback = self.awaiting_verdict(ecus);
 
@@ -941,6 +1037,8 @@ impl FlashEngine {
                     s.state = EcuState::RolledBack;
                 }
             }
+            let gateway_id = node.iter().find_map(|(_, gw, _)| gw.as_deref());
+            self.restart_owed_after_rollback(gateway_id).await?;
         }
         let to_rollback = own;
         if to_rollback.is_empty() {
