@@ -205,10 +205,10 @@ pub(crate) async fn wait_out_execute(
 /// The node's `x-update-state` — the update-transaction `phase` plus the
 /// component ids it covers (component-mgr `sovd/routes.rs` `UpdateStateResponse`).
 #[derive(serde::Deserialize)]
-struct NodeUpdateStateProbe {
+pub(crate) struct NodeUpdateStateProbe {
     phase: String,
     #[serde(default)]
-    components: Vec<String>,
+    pub(crate) components: Vec<String>,
     /// The node's boot id (x-update addition) — carried, not yet used.
     #[serde(default)]
     #[allow(dead_code)]
@@ -216,6 +216,18 @@ struct NodeUpdateStateProbe {
     /// Per-component bank facts (machine-manager v0.1.14+); absent on older servers.
     #[serde(default)]
     banks: Vec<BankProbe>,
+    /// Why a `RebootPending` node owes its restart: `activation` or `rollback`.
+    /// Absent on older servers, which read as None.
+    #[serde(default)]
+    reboot_reason: Option<String>,
+}
+
+impl NodeUpdateStateProbe {
+    /// Whether the node owes a restart because of a rollback: the rolled-back
+    /// members keep running until the node boots again.
+    pub(crate) fn rollback_restart_owed(&self) -> bool {
+        self.phase == "RebootPending" && self.reboot_reason.as_deref() == Some("rollback")
+    }
 }
 
 /// One `banks[]` entry of `x-update-state` — only what part resume reads.
@@ -292,13 +304,41 @@ fn digest_hex(manifest: &sumo_onboard::Manifest, i: usize) -> Option<String> {
 /// unreachable/absent (an older device predating the field) or the body will
 /// not parse — the caller treats any failure as unconfirmed and refuses the
 /// destructive rollback.
-async fn read_node_update_state(
+pub(crate) async fn read_node_update_state(
     server_url: &str,
     paths: &Paths,
     token: &str,
     insecure: bool,
     ca_cert_pem: Option<&[u8]>,
 ) -> Result<NodeUpdateStateProbe, EngineError> {
+    let answer = node_update_state_answer(server_url, paths, token, insecure, ca_cert_pem).await?;
+    parse_node_update_state(paths, answer)
+}
+
+/// [`read_node_update_state`] with a 404 read as `None`: the device has no node
+/// update state at all.
+pub(crate) async fn read_node_update_state_if_served(
+    server_url: &str,
+    paths: &Paths,
+    token: &str,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<Option<NodeUpdateStateProbe>, EngineError> {
+    let answer = node_update_state_answer(server_url, paths, token, insecure, ca_cert_pem).await?;
+    if answer.1 == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    parse_node_update_state(paths, answer).map(Some)
+}
+
+/// The node update state's answer: the resource read, its status and body.
+async fn node_update_state_answer(
+    server_url: &str,
+    paths: &Paths,
+    token: &str,
+    insecure: bool,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<(&'static str, reqwest::StatusCode, String), EngineError> {
     // Same one-off CA-trust seam as the node-verdict POST.
     let client = build_verdict_client(insecure, ca_cert_pem, "x-update-state")?;
     let base = server_url.trim_end_matches('/');
@@ -318,6 +358,15 @@ async fn read_node_update_state(
         (resource, answer)
     };
     let (status, body) = answer;
+    Ok((resource, status, body))
+}
+
+/// The state out of [`node_update_state_answer`]; a non-2xx answer or a body that
+/// will not parse is the error.
+fn parse_node_update_state(
+    paths: &Paths,
+    (resource, status, body): (&'static str, reqwest::StatusCode, String),
+) -> Result<NodeUpdateStateProbe, EngineError> {
     if !status.is_success() {
         return Err(EngineError::FlashFailed {
             component: "node".to_string(),
